@@ -1,0 +1,8 @@
+{
+  "description": "炒股小助手： holdings-first stock analysis with live 同花顺 quotes, per-stock Muse analysis (major news, valuation, risks), a three-section pre-market briefing （市场研判 / 重要资讯 / 持仓动向）, plus search, favorites and recent views.",
+  "entry": "client/dist/index.html",
+  "name": "炒股小助手",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "ge-gu-cha-xun"
+}

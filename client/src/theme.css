@@ -1,0 +1,104 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 40px;
+  --text-5xl: 48px;
+  --text-5xl--line-height: 52px;
+}
+
+:root {
+  color-scheme: light dark;
+  --bg: #eef1f6;
+  --surface: #ffffff;
+  --surface-alt: #f4f6fa;
+  --text: #131a26;
+  --dim: #68738a;
+  --border: #dde3ec;
+  --accent: #b91c1c;
+  --on-accent: #ffffff;
+  --up: #d92d20;
+  --down: #079455;
+  --flat: #68738a;
+  --gold: #b54708;
+  /* Valuation tiers: 低估 green → 合理 blue → 偏高 amber → 高估 red. */
+  --tier-low: #067647;
+  --tier-low-bg: #dcfae6;
+  --tier-fair: #175cd3;
+  --tier-fair-bg: #e0eaff;
+  --tier-high: #b54708;
+  --tier-high-bg: #fef0c7;
+  --tier-over: #b42318;
+  --tier-over-bg: #fee4e2;
+  /* Risk highlight: red text on a pale red wash. */
+  --risk: #b42318;
+  --risk-bg: #fff1f0;
+  --risk-border: #f5c6c0;
+  --radius: 14px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-alt);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0b0e14;
+    --surface: #141a24;
+    --surface-alt: #1b2331;
+    --text: #e8edf5;
+    --dim: #8b96a8;
+    --border: #232d3f;
+    --accent: #ff4040;
+    --on-accent: #ffffff;
+    --up: #ff4040;
+    --down: #00c853;
+    --flat: #8b96a8;
+    --gold: #d4a94e;
+    --tier-low: #32d583;
+    --tier-low-bg: #053321;
+    --tier-fair: #84adff;
+    --tier-fair-bg: #102a56;
+    --tier-high: #fdb022;
+    --tier-high-bg: #4a2c04;
+    --tier-over: #ff8a80;
+    --tier-over-bg: #4d1410;
+    --risk: #ff8a80;
+    --risk-bg: #2b1210;
+    --risk-border: #6e2a24;
+  }
+}
+
+body {
+  font-family:
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui,
+    sans-serif;
+}
+
+.num {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Phone tap targets: at least 32px tall. */
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+}

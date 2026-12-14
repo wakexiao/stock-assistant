@@ -1,0 +1,2118 @@
+// 炒股小助手 actions. All market data comes from the 同花顺金融数据 API. The
+// credential lives in Muse secure storage behind a helper only the user's
+// agent can run, so fetches go through ctx.agent.spawnTask: the agent runs a
+// generated script that calls the helper and saves the real payload back
+// through the save actions. Results are cached in ctx.db to spare the daily
+// API quota (search 24h, detail 10min, favorite prices 5min).
+import {
+defineAction,
+z,
+type ActionsModule,
+type Ctx,
+} from "@hatch/space-sdk";
+import { and, count, desc, eq, inArray, max } from "drizzle-orm";
+import * as schema from "./schema";
+
+const DETAIL_CACHE_MS = 10 * 60 * 1000;
+const FAVORITE_FRESH_MS = 5 * 60 * 1000;
+const SEARCH_CACHE_MS = 24 * 60 * 60 * 1000;
+const JOB_STALE_MS = 10 * 60 * 1000;
+const ANALYSIS_FRESH_MS = 12 * 60 * 60 * 1000;
+const HELPER =
+  "~/workspace/custom-connectors/custom.tonghuashun-finance-3/bin/hithink.py";
+
+// The user's holdings, confirmed from their 2026-12-14 screenshot. Seeded
+// once (meta flag); afterwards the user adds/removes holdings in the UI.
+const INITIAL_HOLDINGS: StockRef[] = [
+  { thscode: "000049.SZ", ticker: "000049", name: "德赛电池", exchange: "SZ", assetType: "a-share" },
+  { thscode: "000063.SZ", ticker: "000063", name: "中兴通讯", exchange: "SZ", assetType: "a-share" },
+  { thscode: "000568.SZ", ticker: "000568", name: "泸州老窖", exchange: "SZ", assetType: "a-share" },
+  { thscode: "000858.SZ", ticker: "000858", name: "五粮液", exchange: "SZ", assetType: "a-share" },
+  { thscode: "159740.SZ", ticker: "159740", name: "恒生科技ETF大成", exchange: "SZ", assetType: "fund-etf" },
+  { thscode: "300015.SZ", ticker: "300015", name: "爱尔眼科", exchange: "SZ", assetType: "a-share" },
+  { thscode: "600438.SH", ticker: "600438", name: "通威股份", exchange: "SH", assetType: "a-share" },
+  { thscode: "600887.SH", ticker: "600887", name: "伊利股份", exchange: "SH", assetType: "a-share" },
+  { thscode: "601390.SH", ticker: "601390", name: "中国中铁", exchange: "SH", assetType: "a-share" },
+  { thscode: "601669.SH", ticker: "601669", name: "中国电建", exchange: "SH", assetType: "a-share" },
+];
+
+const stockRef = z.object({
+  thscode: z.string().regex(/^\d{6}\.(SH|SZ|BJ)$/),
+  ticker: z.string().min(1).max(12),
+  name: z.string().min(1).max(40),
+  exchange: z.string().max(8).nullable(),
+  assetType: z.string().max(16).default("a-share"),
+});
+type StockRef = z.infer<typeof stockRef>;
+
+const num = z.number().nullable();
+
+const searchItem = stockRef.extend({ listDate: z.string().nullable() });
+
+const detailPayload = z.object({
+  thscode: z.string(),
+  ticker: z.string(),
+  name: z.string(),
+  exchange: z.string().nullable(),
+  assetType: z.string().default("a-share"),
+  snapshot: z.object({
+    error: z.string().nullable(),
+    timestamp: num,
+    item: z
+      .object({
+        lastPrice: num,
+        priceChange: num,
+        priceChangeRatioPct: num,
+        openPrice: num,
+        highPrice: num,
+        lowPrice: num,
+        prevPrice: num,
+        volume: num,
+        turnover: num,
+      })
+      .nullable(),
+  }),
+  history: z.object({
+    error: z.string().nullable(),
+    timestamp: num,
+    bars: z.array(
+      z.object({
+        dateMs: z.number(),
+        open: num,
+        high: num,
+        low: num,
+        close: num,
+        volume: num,
+        turnover: num,
+      }),
+    ),
+  }),
+  valuation: z.object({
+    error: z.string().nullable(),
+    timestamp: num,
+    item: z
+      .object({
+        peTtm: num,
+        peMrq: num,
+        pbMrq: num,
+        psTtm: num,
+        pcfTtm: num,
+      })
+      .nullable(),
+  }),
+  financial: z.object({
+    error: z.string().nullable(),
+    report: z.string().nullable(),
+    abilities: z.array(
+      z.object({
+        ability: z.string(),
+        indicators: z.array(
+          z.object({ indexId: z.string(), value: z.string().nullable() }),
+        ),
+      }),
+    ),
+  }),
+});
+
+const detailResponse = detailPayload.extend({
+  fetchedAt: z.string(),
+  fromCache: z.boolean(),
+});
+type Detail = z.infer<typeof detailResponse>;
+
+const homeStock = z.object({
+  thscode: z.string(),
+  ticker: z.string(),
+  name: z.string(),
+  exchange: z.string().nullable(),
+  isFavorite: z.boolean(),
+  isHolding: z.boolean(),
+  assetType: z.string(),
+  lastViewedAt: z.string().nullable(),
+  favLastPrice: num,
+  favChangePct: num,
+  favUpdatedAt: z.string().nullable(),
+  groupIds: z.array(z.number()),
+});
+
+const watchlistGroupOut = z.object({
+  id: z.number(),
+  name: z.string(),
+  stocks: z.array(homeStock),
+  latestBriefing: z
+    .object({
+      id: z.number(),
+      title: z.string(),
+      summary: z.string(),
+      body: z.string(),
+      generatedAt: z.string(),
+    })
+    .nullable(),
+});
+
+const jobStatus = z.enum(["pending", "done", "failed"]);
+
+// Structured company profile added 2026-12-14: fair-value range, sector +
+// peer comparison, shareholder count, main-business revenue mix. Every
+// field defaults so a partial agent payload still parses; a block the
+// agent could not source carries unavailableReason instead of invented
+// numbers. Null on analyses cached before this existed (getAnalysis
+// regenerates those).
+const profilePayload = z.object({
+  fairValue: z
+    .object({
+      peLow: num.default(null),
+      peHigh: num.default(null),
+      pbLow: num.default(null),
+      pbHigh: num.default(null),
+      priceLow: num.default(null),
+      priceHigh: num.default(null),
+      currentPrice: num.default(null),
+      position: z.string().max(300).default(""),
+      basis: z.string().max(1200).default(""),
+      unavailableReason: z.string().max(400).default(""),
+    })
+    .nullable()
+    .default(null),
+  sector: z
+    .object({
+      industry: z.string().max(160).default(""),
+      concepts: z.array(z.string().max(60)).max(16).default([]),
+      sectorName: z.string().max(160).default(""),
+      sectorPeMedian: num.default(null),
+      sectorPbMedian: num.default(null),
+      sectorSampleSize: num.default(null),
+      comparison: z.string().max(1200).default(""),
+      peers: z
+        .array(
+          z.object({
+            name: z.string().max(60),
+            thscode: z.string().max(16).nullable().default(null),
+            peTtm: num.default(null),
+            pbMrq: num.default(null),
+          }),
+        )
+        .max(10)
+        .default([]),
+      source: z.string().max(400).default(""),
+      asOf: z.string().max(120).default(""),
+      unavailableReason: z.string().max(400).default(""),
+    })
+    .nullable()
+    .default(null),
+  shareholders: z
+    .object({
+      count: num.default(null),
+      prevCount: num.default(null),
+      changePct: num.default(null),
+      period: z.string().max(120).default(""),
+      trend: z
+        .array(
+          z.object({
+            period: z.string().max(60),
+            count: z.number(),
+          }),
+        )
+        .max(10)
+        .default([]),
+      interpretation: z.string().max(800).default(""),
+      source: z.string().max(400).default(""),
+      asOf: z.string().max(120).default(""),
+      unavailableReason: z.string().max(400).default(""),
+    })
+    .nullable()
+    .default(null),
+  mainBusiness: z
+    .object({
+      summary: z.string().max(1000).default(""),
+      revenueMix: z
+        .array(
+          z.object({
+            name: z.string().max(80),
+            sharePct: num.default(null),
+            revenueText: z.string().max(80).default(""),
+          }),
+        )
+        .max(10)
+        .default([]),
+      period: z.string().max(120).default(""),
+      source: z.string().max(400).default(""),
+      asOf: z.string().max(120).default(""),
+      unavailableReason: z.string().max(400).default(""),
+    })
+    .nullable()
+    .default(null),
+});
+
+const analysisPayload = z.object({
+  thscode: z.string(),
+  verdict: z.string().min(1).max(200),
+  // Current structure (user preference 2026-12-14): 大新闻 / 估值合理性 / 风险分析,
+  // trend compressed to a line or two of background.
+  bigNews: z.string().max(3000).default(""),
+  valuation: z.string().min(1).max(3000),
+  // Structured valuation tier, shown as the badge in the detail page's
+  // 估值 section; must match the tier stated in `valuation`. Null on
+  // analyses cached before this field existed (client parses the text).
+  valuationTier: z
+    .enum(["低估", "合理", "偏高", "高估", "不适用"])
+    .nullable()
+    .default(null),
+  // One or two sentences backing the tier, shown next to the badge.
+  valuationBasis: z.string().max(400).default(""),
+  riskAnalysis: z.string().max(3000).default(""),
+  // False only when there is no material risk worth flagging; the client
+  // highlights the risk section red only when this is true. Defaults true
+  // so cached analyses (which always listed risks) stay highlighted.
+  hasRisk: z.boolean().default(true),
+  trendBrief: z.string().max(600).default(""),
+  profile: profilePayload.nullable().default(null),
+  risks: z.array(z.string().max(300)).max(8),
+  dataTime: z.string().nullable(),
+  // Legacy fields from the first structure, kept optional so cached rows parse.
+  trend: z.string().max(2000).default(""),
+  financial: z.string().max(2000).default(""),
+  capitalNews: z.string().max(2000).default(""),
+  conclusion: z.string().max(2000).default(""),
+});
+
+const briefingOut = z.object({
+  id: z.number(),
+  title: z.string(),
+  summary: z.string(),
+  body: z.string(),
+  source: z.string(),
+  generatedAt: z.string(),
+});
+
+export const Actions = {
+  getHome: defineAction({
+    description:
+      "Lists the user's holdings, watchlist （自选） groups with their stocks and latest per-group briefing, recently viewed stocks, and the latest pre-market briefing.",
+    request: z.object({}),
+    response: z.object({
+      holdings: z.array(homeStock),
+      favorites: z.array(homeStock),
+      groups: z.array(watchlistGroupOut),
+      recent: z.array(homeStock),
+      latestBriefing: briefingOut.nullable(),
+      briefingCount: z.number(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      await seedHoldingsOnce(ctx);
+      await ensureWatchlist(ctx);
+      // Independent reads in parallel; group briefings fetch only the
+      // latest row per group (bodies are long and accumulate), and the
+      // briefing total is a COUNT instead of loading every briefing.
+      const [rows, members, groupRows, latestGroupBriefingIds, briefings, briefingTotal] =
+        await Promise.all([
+          db
+            .select()
+            .from(schema.stocks)
+            .orderBy(desc(schema.stocks.lastViewedAt)),
+          db.select().from(schema.watchlistMembers),
+          db
+            .select()
+            .from(schema.watchlistGroups)
+            .orderBy(schema.watchlistGroups.sort, schema.watchlistGroups.id),
+          db
+            .select({ id: max(schema.groupBriefings.id) })
+            .from(schema.groupBriefings)
+            .groupBy(schema.groupBriefings.groupId),
+          db
+            .select()
+            .from(schema.briefings)
+            .orderBy(desc(schema.briefings.id))
+            .limit(1),
+          db.select({ value: count() }).from(schema.briefings),
+        ]);
+      const latestIds = latestGroupBriefingIds
+        .map((r) => r.id)
+        .filter((id): id is number => id !== null);
+      const groupBriefingRows = latestIds.length
+        ? await db
+            .select()
+            .from(schema.groupBriefings)
+            .where(inArray(schema.groupBriefings.id, latestIds))
+        : [];
+      const groupIdsByCode = new Map<string, number[]>();
+      for (const m of members) {
+        const list = groupIdsByCode.get(m.thscode) ?? [];
+        list.push(m.groupId);
+        groupIdsByCode.set(m.thscode, list);
+      }
+      const mapped = rows.map((row) => ({
+        thscode: row.thscode,
+        ticker: row.ticker,
+        name: row.name,
+        exchange: row.exchange,
+        assetType: row.assetType,
+        isFavorite: (groupIdsByCode.get(row.thscode)?.length ?? 0) > 0,
+        isHolding: row.isHolding === 1,
+        holdingSort: row.holdingSort,
+        lastViewedAt: row.lastViewedAt?.toISOString() ?? null,
+        favLastPrice: row.favLastPrice,
+        favChangePct: row.favChangePct,
+        favUpdatedAt: row.favUpdatedAt?.toISOString() ?? null,
+        groupIds: groupIdsByCode.get(row.thscode) ?? [],
+      }));
+      const byCode = new Map(mapped.map((s) => [s.thscode, s]));
+      const groups = groupRows.map((g) => {
+        const stocks = members
+          .filter((m) => m.groupId === g.id)
+          .sort((a, b) => a.sort - b.sort)
+          .map((m) => byCode.get(m.thscode))
+          .filter((s): s is NonNullable<typeof s> => Boolean(s));
+        const latest = groupBriefingRows.find((b) => b.groupId === g.id);
+        return {
+          id: g.id,
+          name: g.name,
+          stocks,
+          latestBriefing: latest
+            ? {
+                id: latest.id,
+                title: latest.title,
+                summary: latest.summary,
+                body: latest.body,
+                generatedAt: latest.generatedAt.toISOString(),
+              }
+            : null,
+        };
+      });
+      const latest = briefings[0];
+      return {
+        holdings: mapped
+          .filter((s) => s.isHolding)
+          .sort((a, b) => a.holdingSort - b.holdingSort),
+        favorites: mapped.filter((s) => s.isFavorite),
+        groups,
+        recent: mapped.filter((s) => s.lastViewedAt).slice(0, 20),
+        latestBriefing: latest
+          ? {
+              id: latest.id,
+              title: latest.title,
+              summary: latest.summary,
+              body: latest.body,
+              source: latest.source,
+              generatedAt: latest.generatedAt.toISOString(),
+            }
+          : null,
+        briefingCount: briefingTotal[0]?.value ?? 0,
+      };
+    },
+  }),
+
+  searchStocks: defineAction({
+    description:
+      "Searches A-share stocks by code or name via 同花顺 ticker search. Returns cached results (24h) or starts a background fetch job to poll with getJob.",
+    request: z.object({ q: z.string().trim().min(1).max(30) }),
+    response: z.object({
+      status: jobStatus,
+      jobId: z.number().nullable(),
+      query: z.string(),
+      fromCache: z.boolean(),
+      fetchedAt: z.string().nullable(),
+      items: z.array(searchItem),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const query = args.q.trim();
+      const cached = await db
+        .select()
+        .from(schema.searchCache)
+        .where(eq(schema.searchCache.query, query))
+        .limit(1);
+      const hit = cached[0];
+      if (hit && Date.now() - hit.fetchedAt.getTime() < SEARCH_CACHE_MS) {
+        return {
+          status: "done" as const,
+          jobId: null,
+          query,
+          fromCache: true,
+          fetchedAt: hit.fetchedAt.toISOString(),
+          items: z.array(searchItem).parse(JSON.parse(hit.payload)),
+          error: null,
+        };
+      }
+      const job = await startJob(ctx, "search", query, (jobId) =>
+        searchTaskMessage(jobId, query),
+      );
+      return {
+        status: job.status,
+        jobId: job.id,
+        query,
+        fromCache: false,
+        fetchedAt: null,
+        items: [],
+        error: job.error,
+      };
+    },
+  }),
+
+  getStockDetail: defineAction({
+    description:
+      "Returns quote snapshot, 1-year daily bars, valuation and financial indicators for one A-share stock from 同花顺. Serves the 10-minute cache unless force is set; otherwise starts a background fetch job to poll with getJob, returning any stale cache meanwhile.",
+    request: stockRef.extend({ force: z.boolean().default(false) }),
+    response: z.object({
+      status: jobStatus,
+      jobId: z.number().nullable(),
+      detail: detailResponse.nullable(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const ref: StockRef = {
+        thscode: args.thscode,
+        ticker: args.ticker,
+        name: args.name,
+        exchange: args.exchange,
+        assetType: args.assetType,
+      };
+      await touchStock(ctx, ref, true);
+      const cached = await db
+        .select()
+        .from(schema.detailCache)
+        .where(eq(schema.detailCache.thscode, ref.thscode))
+        .limit(1);
+      const hit = cached[0];
+      const cachedDetail: Detail | null = hit
+        ? {
+            ...detailPayload.parse(JSON.parse(hit.payload)),
+            fetchedAt: hit.fetchedAt.toISOString(),
+            fromCache: true,
+          }
+        : null;
+      if (
+        hit &&
+        !args.force &&
+        Date.now() - hit.fetchedAt.getTime() < DETAIL_CACHE_MS
+      ) {
+        return {
+          status: "done" as const,
+          jobId: null,
+          detail: cachedDetail,
+          error: null,
+        };
+      }
+      const job = await startJob(ctx, "detail", ref.thscode, (jobId) =>
+        detailTaskMessage(jobId, ref),
+      );
+      return {
+        status: job.status,
+        jobId: job.id,
+        detail: cachedDetail,
+        error: job.error,
+      };
+    },
+  }),
+
+  getJob: defineAction({
+    description: "Returns the status of a background fetch job.",
+    request: z.object({ jobId: z.number().int().positive() }),
+    response: z.object({
+      jobId: z.number(),
+      kind: z.string(),
+      status: jobStatus,
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.fetchJobs)
+        .where(eq(schema.fetchJobs.id, args.jobId))
+        .limit(1);
+      const job = rows[0];
+      if (!job) {
+        return {
+          jobId: args.jobId,
+          kind: "unknown",
+          status: "failed" as const,
+          error: "取数任务不存在，请重试。",
+        };
+      }
+      if (
+        job.status === "pending" &&
+        Date.now() - job.createdAt.getTime() > JOB_STALE_MS
+      ) {
+        const error = "取数超时，任务没有回报，请点刷新重试。";
+        await db
+          .update(schema.fetchJobs)
+          .set({ status: "failed", error, finishedAt: new Date() })
+          .where(eq(schema.fetchJobs.id, job.id));
+        return { jobId: job.id, kind: job.kind, status: "failed" as const, error };
+      }
+      return {
+        jobId: job.id,
+        kind: job.kind,
+        status: job.status,
+        error: job.error,
+      };
+    },
+  }),
+
+  toggleFavorite: defineAction({
+    description: "Adds a stock to or removes it from the first watchlist （自选） group (legacy favorite toggle).",
+    request: stockRef,
+    response: z.object({ thscode: z.string(), isFavorite: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await ensureWatchlist(ctx);
+      await touchStock(ctx, args, false);
+      const groups = await db
+        .select()
+        .from(schema.watchlistGroups)
+        .orderBy(schema.watchlistGroups.sort, schema.watchlistGroups.id)
+        .limit(1);
+      const first = groups[0];
+      if (!first) return { thscode: args.thscode, isFavorite: false };
+      const inGroup = await toggleMembership(ctx, first.id, args.thscode);
+      return { thscode: args.thscode, isFavorite: inGroup };
+    },
+  }),
+
+  refreshFavorites: defineAction({
+    description:
+      "Starts a background job refreshing watchlist （自选） stocks' latest price and change percent in one batched 同花顺 snapshot call when stale (or forced). Poll with getJob.",
+    request: z.object({ force: z.boolean().default(false) }),
+    response: z.object({
+      status: jobStatus,
+      jobId: z.number().nullable(),
+      skipped: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await ensureWatchlist(ctx);
+      const memberRows = await db.select().from(schema.watchlistMembers);
+      const memberCodes = new Set(memberRows.map((m) => m.thscode));
+      const favorites = (await db.select().from(schema.stocks)).filter((row) =>
+        memberCodes.has(row.thscode),
+      );
+      return startPriceRefresh(
+        ctx,
+        favorites,
+        args.force,
+        "favorites",
+        "saveFavoritePrices",
+        "刷新自选股行情",
+      );
+    },
+  }),
+
+  toggleHolding: defineAction({
+    description: "Adds a stock to or removes it from the user's holdings.",
+    request: stockRef,
+    response: z.object({ thscode: z.string(), isHolding: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await seedHoldingsOnce(ctx);
+      await touchStock(ctx, args, false);
+      const rows = await db
+        .select()
+        .from(schema.stocks)
+        .where(eq(schema.stocks.thscode, args.thscode))
+        .limit(1);
+      const next = rows[0]?.isHolding === 1 ? 0 : 1;
+      const holdings = await db
+        .select()
+        .from(schema.stocks)
+        .where(eq(schema.stocks.isHolding, 1));
+      const nextSort =
+        holdings.reduce((max, h) => Math.max(max, h.holdingSort), 0) + 1;
+      await db
+        .update(schema.stocks)
+        .set({ isHolding: next, ...(next === 1 ? { holdingSort: nextSort } : {}) })
+        .where(eq(schema.stocks.thscode, args.thscode));
+      return { thscode: args.thscode, isHolding: next === 1 };
+    },
+  }),
+
+  refreshHoldings: defineAction({
+    description:
+      "Starts a background job refreshing holdings' latest price and change percent in batched 同花顺 snapshot calls (A-shares and ETFs separately) when stale (or forced). Poll with getJob.",
+    request: z.object({ force: z.boolean().default(false) }),
+    response: z.object({
+      status: jobStatus,
+      jobId: z.number().nullable(),
+      skipped: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await seedHoldingsOnce(ctx);
+      const holdings = await db
+        .select()
+        .from(schema.stocks)
+        .where(eq(schema.stocks.isHolding, 1));
+      return startPriceRefresh(
+        ctx,
+        holdings,
+        args.force,
+        "holdings",
+        "saveHoldingPrices",
+        "刷新持仓行情",
+      );
+    },
+  }),
+
+  refreshPrices: defineAction({
+    description:
+      "Starts one background job refreshing latest price and change percent for holdings and watchlist stocks together in batched 同花顺 snapshot calls when stale (or forced). Reuses an already-running price job instead of spawning another. Poll with getJob.",
+    request: z.object({ force: z.boolean().default(false) }),
+    response: z.object({
+      status: jobStatus,
+      jobId: z.number().nullable(),
+      skipped: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await seedHoldingsOnce(ctx);
+      await ensureWatchlist(ctx);
+      const [memberRows, rows] = await Promise.all([
+        db.select().from(schema.watchlistMembers),
+        db.select().from(schema.stocks),
+      ]);
+      const memberCodes = new Set(memberRows.map((m) => m.thscode));
+      const tracked = rows.filter(
+        (row) => row.isHolding === 1 || memberCodes.has(row.thscode),
+      );
+      return startPriceRefresh(
+        ctx,
+        tracked,
+        args.force,
+        "favorites",
+        "saveFavoritePrices",
+        "刷新持仓与自选行情",
+      );
+    },
+  }),
+
+  getAnalysis: defineAction({
+    description:
+      "Returns the cached Muse analysis for one stock (major news, valuation tier with a fair-value PE/PB and price range, sector and peer comparison, shareholder count, main-business revenue mix, risk analysis), generated by the background agent from real 同花顺 data plus cited public sources. Starts a generation job when missing, older than 12 hours, predating the profile fields, or forced; poll with getJob.",
+    request: stockRef.extend({ force: z.boolean().default(false) }),
+    response: z.object({
+      status: jobStatus,
+      jobId: z.number().nullable(),
+      analysis: analysisPayload
+        .extend({ generatedAt: z.string() })
+        .nullable(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const ref: StockRef = {
+        thscode: args.thscode,
+        ticker: args.ticker,
+        name: args.name,
+        exchange: args.exchange,
+        assetType: args.assetType,
+      };
+      await touchStock(ctx, ref, false);
+      const rows = await db
+        .select()
+        .from(schema.analyses)
+        .where(eq(schema.analyses.thscode, ref.thscode))
+        .limit(1);
+      const hit = rows[0];
+      const cached = hit
+        ? {
+            ...analysisPayload.parse(JSON.parse(hit.payload)),
+            generatedAt: hit.generatedAt.toISOString(),
+          }
+        : null;
+      if (
+        hit &&
+        cached?.profile &&
+        !args.force &&
+        Date.now() - hit.generatedAt.getTime() < ANALYSIS_FRESH_MS
+      ) {
+        return { status: "done" as const, jobId: null, analysis: cached, error: null };
+      }
+      const job = await startJob(ctx, "analysis", ref.thscode, (jobId) =>
+        analysisTaskMessage(jobId, ref),
+      );
+      return { status: job.status, jobId: job.id, analysis: cached, error: job.error };
+    },
+  }),
+
+  generateBriefing: defineAction({
+    description:
+      "Starts a background job generating a pre-market briefing in three sections （市场研判 / 重要资讯 / 持仓动向， only holdings with important changes are named) from 同花顺 flash news, notices and quotes. Poll with getJob; the result appears via getHome latestBriefing.",
+    request: z.object({}),
+    response: z.object({
+      status: jobStatus,
+      jobId: z.number().nullable(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      await seedHoldingsOnce(ctx);
+      const holdings = await db
+        .select()
+        .from(schema.stocks)
+        .where(eq(schema.stocks.isHolding, 1));
+      const refs: StockRef[] = holdings
+        .sort((a, b) => a.holdingSort - b.holdingSort)
+        .map((h) => ({
+          thscode: h.thscode,
+          ticker: h.ticker,
+          name: h.name,
+          exchange: h.exchange,
+          assetType: h.assetType,
+        }));
+      const day = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Shanghai",
+      }).format(new Date());
+      const job = await startJob(ctx, "briefing", day, (jobId) =>
+        briefingTaskMessage(jobId, refs),
+      );
+      return { status: job.status, jobId: job.id, error: job.error };
+    },
+  }),
+
+  clearRecent: defineAction({
+    description: "Clears recently viewed stocks that are not holdings or in a watchlist group.",
+    request: z.object({}),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const memberCodes = new Set(
+        (await db.select().from(schema.watchlistMembers)).map((m) => m.thscode),
+      );
+      const rows = await db.select().from(schema.stocks);
+      for (const row of rows) {
+        if (row.isHolding === 1 || memberCodes.has(row.thscode)) {
+          await db
+            .update(schema.stocks)
+            .set({ lastViewedAt: null })
+            .where(eq(schema.stocks.thscode, row.thscode));
+        } else {
+          await db
+            .delete(schema.stocks)
+            .where(eq(schema.stocks.thscode, row.thscode));
+        }
+      }
+      return { ok: true };
+    },
+  }),
+
+  // Client-initiated group/stock operations deliberately do NOT call
+  // ctx.invalidateQueries: the client applies them optimistically and
+  // keeps its current tab/scroll/open stock. Broadcasting an invalidation
+  // made every open client refetch everything and visibly reset the page
+  // back to the holdings tab. Only background saves (prices, briefings)
+  // invalidate, and only the ["home"] query.
+  createGroup: defineAction({
+    description: "Creates a new watchlist （自选） group with a custom name; it becomes a new tab on the home page.",
+    request: z.object({ name: z.string().trim().min(1, "先给自选组起个名字。").max(20, "组名最多 20 个字。") }),
+    response: z.object({ id: z.number(), name: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await ensureWatchlist(ctx);
+      const name = args.name.trim();
+      const existing = await db.select().from(schema.watchlistGroups);
+      if (existing.some((g) => g.name === name)) {
+        throw new Error(`已经有一个叫「${name}」的自选组了，换个名字试试。`);
+      }
+      const sort = existing.reduce((max, g) => Math.max(max, g.sort), 0) + 1;
+      const [inserted] = await db
+        .insert(schema.watchlistGroups)
+        .values({ name, sort })
+        .returning();
+      if (!inserted) throw new Error("自选组创建失败，请重试。");
+      return { id: inserted.id, name: inserted.name };
+    },
+  }),
+
+  renameGroup: defineAction({
+    description: "Renames a watchlist （自选） group.",
+    request: z.object({
+      groupId: z.number().int().positive(),
+      name: z.string().trim().min(1, "组名不能为空。").max(20, "组名最多 20 个字。"),
+    }),
+    response: z.object({ id: z.number(), name: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const name = args.name.trim();
+      const existing = await db.select().from(schema.watchlistGroups);
+      if (!existing.some((g) => g.id === args.groupId)) {
+        throw new Error("这个自选组不存在，可能已被删除。");
+      }
+      if (existing.some((g) => g.id !== args.groupId && g.name === name)) {
+        throw new Error(`已经有一个叫「${name}」的自选组了，换个名字试试。`);
+      }
+      await db
+        .update(schema.watchlistGroups)
+        .set({ name })
+        .where(eq(schema.watchlistGroups.id, args.groupId));
+      return { id: args.groupId, name };
+    },
+  }),
+
+  deleteGroup: defineAction({
+    description: "Deletes a watchlist （自选） group with its memberships and group briefings. The stocks themselves and other groups are untouched.",
+    request: z.object({ groupId: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const memberCodes = (
+        await db
+          .select()
+          .from(schema.watchlistMembers)
+          .where(eq(schema.watchlistMembers.groupId, args.groupId))
+      ).map((m) => m.thscode);
+      await db
+        .delete(schema.watchlistMembers)
+        .where(eq(schema.watchlistMembers.groupId, args.groupId));
+      await db
+        .delete(schema.groupBriefings)
+        .where(eq(schema.groupBriefings.groupId, args.groupId));
+      await db
+        .delete(schema.watchlistGroups)
+        .where(eq(schema.watchlistGroups.id, args.groupId));
+      for (const thscode of memberCodes) {
+        await syncFavoriteFlag(ctx, thscode);
+      }
+      return { ok: true };
+    },
+  }),
+
+  toggleGroupMember: defineAction({
+    description: "Adds a stock to or removes it from one watchlist （自选） group.",
+    request: stockRef.extend({ groupId: z.number().int().positive() }),
+    response: z.object({ thscode: z.string(), groupId: z.number(), inGroup: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const groups = await db
+        .select()
+        .from(schema.watchlistGroups)
+        .where(eq(schema.watchlistGroups.id, args.groupId))
+        .limit(1);
+      if (!groups[0]) throw new Error("这个自选组不存在，可能已被删除。");
+      await touchStock(ctx, args, false);
+      const inGroup = await toggleMembership(ctx, args.groupId, args.thscode);
+      return { thscode: args.thscode, groupId: args.groupId, inGroup };
+    },
+  }),
+
+  reorderGroups: defineAction({
+    description:
+      "Reorders the watchlist （自选） groups (tab order). groupIds must be a permutation of all existing group ids; the holdings tab is fixed first and not part of this order.",
+    request: z.object({
+      groupIds: z.array(z.number().int().positive()).max(50),
+    }),
+    response: z.object({ ok: z.boolean(), groupIds: z.array(z.number()) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select().from(schema.watchlistGroups);
+      const existingIds = new Set(existing.map((g) => g.id));
+      const given = new Set(args.groupIds);
+      if (
+        given.size !== args.groupIds.length ||
+        given.size !== existingIds.size ||
+        ![...given].every((id) => existingIds.has(id))
+      ) {
+        throw new Error("分组排序与现有自选组对不上，请刷新后再试。");
+      }
+      for (const [index, groupId] of args.groupIds.entries()) {
+        await db
+          .update(schema.watchlistGroups)
+          .set({ sort: index + 1 })
+          .where(eq(schema.watchlistGroups.id, groupId));
+      }
+      return { ok: true, groupIds: args.groupIds };
+    },
+  }),
+
+  reorderGroupMembers: defineAction({
+    description:
+      "Reorders the stocks inside one watchlist （自选） group. thscodes must be a permutation of that group's current member codes.",
+    request: z.object({
+      groupId: z.number().int().positive(),
+      thscodes: z
+        .array(z.string().regex(/^\d{6}\.(SH|SZ|BJ)$/))
+        .max(200),
+    }),
+    response: z.object({ ok: z.boolean(), thscodes: z.array(z.string()) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const groups = await db
+        .select()
+        .from(schema.watchlistGroups)
+        .where(eq(schema.watchlistGroups.id, args.groupId))
+        .limit(1);
+      if (!groups[0]) throw new Error("这个自选组不存在，可能已被删除。");
+      const members = (await db.select().from(schema.watchlistMembers)).filter(
+        (m) => m.groupId === args.groupId,
+      );
+      const memberCodes = new Set(members.map((m) => m.thscode));
+      const given = new Set(args.thscodes);
+      if (
+        given.size !== args.thscodes.length ||
+        given.size !== memberCodes.size ||
+        ![...given].every((code) => memberCodes.has(code))
+      ) {
+        throw new Error("股票排序与组内现有股票对不上，请刷新后再试。");
+      }
+      for (const [index, thscode] of args.thscodes.entries()) {
+        await db
+          .update(schema.watchlistMembers)
+          .set({ sort: index + 1 })
+          .where(
+            and(
+              eq(schema.watchlistMembers.groupId, args.groupId),
+              eq(schema.watchlistMembers.thscode, thscode),
+            ),
+          );
+      }
+      return { ok: true, thscodes: args.thscodes };
+    },
+  }),
+
+  generateGroupBriefing: defineAction({
+    description:
+      "Starts a background job generating a briefing scoped to one watchlist （自选） group in three sections （市场研判 / 重要资讯 / 组内动向， only stocks with important changes are named) from 同花顺 flash news, notices and quotes. Poll with getJob; the result appears in getHome groups[].latestBriefing.",
+    request: z.object({ groupId: z.number().int().positive() }),
+    response: z.object({
+      status: jobStatus,
+      jobId: z.number().nullable(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const groups = await db
+        .select()
+        .from(schema.watchlistGroups)
+        .where(eq(schema.watchlistGroups.id, args.groupId))
+        .limit(1);
+      const group = groups[0];
+      if (!group) {
+        return { status: "failed" as const, jobId: null, error: "这个自选组不存在，可能已被删除。" };
+      }
+      const memberRows = (await db.select().from(schema.watchlistMembers))
+        .filter((m) => m.groupId === args.groupId)
+        .sort((a, b) => a.sort - b.sort);
+      if (memberRows.length === 0) {
+        return {
+          status: "failed" as const,
+          jobId: null,
+          error: `「${group.name}」里还没有股票，先搜索添加几只再生成简报。`,
+        };
+      }
+      const stockRows = await db.select().from(schema.stocks);
+      const byCode = new Map(stockRows.map((r) => [r.thscode, r]));
+      const refs: StockRef[] = memberRows
+        .map((m) => byCode.get(m.thscode))
+        .filter((r): r is NonNullable<typeof r> => Boolean(r))
+        .map((r) => ({
+          thscode: r.thscode,
+          ticker: r.ticker,
+          name: r.name,
+          exchange: r.exchange,
+          assetType: r.assetType,
+        }));
+      const job = await startJob(ctx, "group-briefing", String(args.groupId), (jobId) =>
+        briefingTaskMessage(jobId, refs, { groupId: group.id, groupName: group.name }),
+      );
+      return { status: job.status, jobId: job.id, error: job.error };
+    },
+  }),
+
+  // ---- save actions, called by the background agent with the real payload ----
+
+  saveSearchResults: defineAction({
+    description:
+      "Saves 同花顺 ticker search results fetched by the background agent (payloadFile is base64 JSON via $file).",
+    request: z.object({
+      jobId: z.number().int().positive(),
+      payloadFile: z.string().min(1),
+    }),
+    response: z.object({ ok: z.boolean(), count: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const job = await requireJob(ctx, args.jobId, "search");
+      const payload = z
+        .object({
+          error: z.string().nullable().optional(),
+          items: z.array(searchItem).optional(),
+        })
+        .parse(decodePayload(args.payloadFile));
+      if (payload.error || !payload.items) {
+        await finishJob(ctx, job.id, payload.error ?? "搜索未返回结果");
+        return { ok: false, count: 0 };
+      }
+      const now = new Date();
+      await db
+        .insert(schema.searchCache)
+        .values({
+          query: job.jobKey,
+          payload: JSON.stringify(payload.items),
+          fetchedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: schema.searchCache.query,
+          set: { payload: JSON.stringify(payload.items), fetchedAt: now },
+        });
+      await finishJob(ctx, job.id, null);
+      return { ok: true, count: payload.items.length };
+    },
+  }),
+
+  saveStockDetail: defineAction({
+    description:
+      "Saves the 同花顺 stock detail payload fetched by the background agent (payloadFile is base64 JSON via $file).",
+    request: z.object({
+      jobId: z.number().int().positive(),
+      payloadFile: z.string().min(1),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const job = await requireJob(ctx, args.jobId, "detail");
+      const payload = detailPayload.parse(decodePayload(args.payloadFile));
+      const allFailed =
+        payload.snapshot.error &&
+        payload.history.error &&
+        payload.valuation.error &&
+        payload.financial.error;
+      if (allFailed) {
+        await finishJob(
+          ctx,
+          job.id,
+          payload.snapshot.error ?? "同花顺接口全部取数失败",
+        );
+        return { ok: false };
+      }
+      const now = new Date();
+      await db
+        .insert(schema.detailCache)
+        .values({
+          thscode: payload.thscode,
+          payload: JSON.stringify(payload),
+          fetchedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: schema.detailCache.thscode,
+          set: { payload: JSON.stringify(payload), fetchedAt: now },
+        });
+      if (payload.snapshot.item) {
+        await db
+          .update(schema.stocks)
+          .set({
+            favLastPrice: payload.snapshot.item.lastPrice,
+            favChangePct: payload.snapshot.item.priceChangeRatioPct,
+            favUpdatedAt: now,
+          })
+          .where(eq(schema.stocks.thscode, payload.thscode));
+      }
+      await finishJob(ctx, job.id, null);
+      return { ok: true };
+    },
+  }),
+
+  saveFavoritePrices: defineAction({
+    description:
+      "Saves favorite stocks' latest prices fetched by the background agent (payloadFile is base64 JSON via $file).",
+    request: z.object({
+      jobId: z.number().int().positive(),
+      payloadFile: z.string().min(1),
+    }),
+    response: z.object({ ok: z.boolean(), updated: z.number() }),
+    async handler(ctx, args) {
+      return savePrices(ctx, args.jobId, "favorites", args.payloadFile);
+    },
+  }),
+
+  saveHoldingPrices: defineAction({
+    description:
+      "Saves holdings' latest prices fetched by the background agent (payloadFile is base64 JSON via $file).",
+    request: z.object({
+      jobId: z.number().int().positive(),
+      payloadFile: z.string().min(1),
+    }),
+    response: z.object({ ok: z.boolean(), updated: z.number() }),
+    async handler(ctx, args) {
+      return savePrices(ctx, args.jobId, "holdings", args.payloadFile);
+    },
+  }),
+
+  saveAnalysis: defineAction({
+    description:
+      "Saves the Muse stock analysis written by the background agent from real 同花顺 data (payloadFile is base64 JSON via $file).",
+    request: z.object({
+      jobId: z.number().int().positive(),
+      payloadFile: z.string().min(1),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const job = await requireJob(ctx, args.jobId, "analysis");
+      const raw = decodePayload(args.payloadFile) as { error?: string };
+      if (raw && typeof raw === "object" && raw.error) {
+        await finishJob(ctx, job.id, raw.error);
+        return { ok: false };
+      }
+      const payload = analysisPayload.parse(raw);
+      const now = new Date();
+      await db
+        .insert(schema.analyses)
+        .values({
+          thscode: payload.thscode,
+          payload: JSON.stringify(payload),
+          generatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: schema.analyses.thscode,
+          set: { payload: JSON.stringify(payload), generatedAt: now },
+        });
+      await finishJob(ctx, job.id, null);
+      return { ok: true };
+    },
+  }),
+
+  saveBriefing: defineAction({
+    description:
+      "Writes a pre-market briefing into the space. The scheduled chat task calls this directly with title/summary/body after sending the user the briefing; the in-space generation job passes its jobId too.",
+    request: z.object({
+      jobId: z.number().int().positive().nullable().default(null),
+      title: z.string().trim().min(1).max(120),
+      summary: z.string().trim().min(1).max(1000),
+      body: z.string().trim().min(1).max(12000),
+      source: z.string().max(32).default("manual"),
+    }),
+    response: z.object({ ok: z.boolean(), id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      if (args.jobId) await requireJob(ctx, args.jobId, "briefing");
+      const [inserted] = await db
+        .insert(schema.briefings)
+        .values({
+          title: args.title,
+          summary: args.summary,
+          body: args.body,
+          source: args.source,
+          generatedAt: new Date(),
+        })
+        .returning();
+      if (args.jobId) await finishJob(ctx, args.jobId, null);
+      ctx.invalidateQueries(["home"]);
+      return { ok: true, id: inserted?.id ?? 0 };
+    },
+  }),
+  saveGroupBriefing: defineAction({
+    description:
+      "Writes a watchlist-group briefing generated by the background agent into the space (jobId and groupId from the generation task).",
+    request: z.object({
+      jobId: z.number().int().positive(),
+      groupId: z.number().int().positive(),
+      title: z.string().trim().min(1).max(120),
+      summary: z.string().trim().min(1).max(1000),
+      body: z.string().trim().min(1).max(12000),
+    }),
+    response: z.object({ ok: z.boolean(), id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const job = await requireJob(ctx, args.jobId, "group-briefing");
+      if (job.jobKey !== String(args.groupId)) {
+        throw new Error("简报任务与自选组不匹配");
+      }
+      const [inserted] = await db
+        .insert(schema.groupBriefings)
+        .values({
+          groupId: args.groupId,
+          title: args.title,
+          summary: args.summary,
+          body: args.body,
+          generatedAt: new Date(),
+        })
+        .returning();
+      await finishJob(ctx, job.id, null);
+      ctx.invalidateQueries(["home"]);
+      return { ok: true, id: inserted?.id ?? 0 };
+    },
+  }),
+} satisfies ActionsModule;
+
+// Shared price-refresh starter. Skips when every price is fresh, and
+// reuses an already-running price job rather than spawning a second
+// background agent for overlapping stocks (holdings and watchlist share
+// the same price columns, so either job's save updates both).
+async function startPriceRefresh(
+  ctx: Ctx,
+  rows: { thscode: string; assetType: string; favUpdatedAt: Date | null }[],
+  force: boolean,
+  kind: "favorites" | "holdings",
+  saveAction: string,
+  what: string,
+): Promise<{
+  status: "pending" | "done" | "failed";
+  jobId: number | null;
+  skipped: boolean;
+  error: string | null;
+}> {
+  if (rows.length === 0) {
+    return { status: "done", jobId: null, skipped: true, error: null };
+  }
+  const allFresh = rows.every(
+    (row) =>
+      row.favUpdatedAt &&
+      Date.now() - row.favUpdatedAt.getTime() < FAVORITE_FRESH_MS,
+  );
+  if (allFresh && !force) {
+    return { status: "done", jobId: null, skipped: true, error: null };
+  }
+  const db = ctx.db<typeof schema>();
+  const pending = await db
+    .select()
+    .from(schema.fetchJobs)
+    .where(
+      and(
+        inArray(schema.fetchJobs.kind, ["favorites", "holdings"]),
+        eq(schema.fetchJobs.status, "pending"),
+      ),
+    )
+    .orderBy(desc(schema.fetchJobs.id))
+    .limit(1);
+  const running = pending[0];
+  if (running && Date.now() - running.createdAt.getTime() < JOB_STALE_MS) {
+    return { status: "pending", jobId: running.id, skipped: false, error: null };
+  }
+  const items = rows.map((row) => ({
+    thscode: row.thscode,
+    assetType: row.assetType,
+  }));
+  const job = await startJob(
+    ctx,
+    kind,
+    items.map((i) => i.thscode).join(","),
+    (jobId) => pricesTaskMessage(jobId, items, saveAction, what),
+  );
+  return { status: job.status, jobId: job.id, skipped: false, error: job.error };
+}
+
+async function savePrices(
+  ctx: Ctx,
+  jobId: number,
+  kind: "favorites" | "holdings",
+  payloadFile: string,
+): Promise<{ ok: boolean; updated: number }> {
+  const db = ctx.db<typeof schema>();
+  const job = await requireJob(ctx, jobId, kind);
+  const payload = z
+    .object({
+      error: z.string().nullable().optional(),
+      items: z
+        .array(
+          z.object({
+            thscode: z.string(),
+            lastPrice: num,
+            changePct: num,
+          }),
+        )
+        .optional(),
+    })
+    .parse(decodePayload(payloadFile));
+  if (payload.error || !payload.items) {
+    await finishJob(ctx, job.id, payload.error ?? "行情未返回结果");
+    return { ok: false, updated: 0 };
+  }
+  const now = new Date();
+  for (const item of payload.items) {
+    await db
+      .update(schema.stocks)
+      .set({
+        favLastPrice: item.lastPrice,
+        favChangePct: item.changePct,
+        favUpdatedAt: now,
+      })
+      .where(eq(schema.stocks.thscode, item.thscode));
+  }
+  await finishJob(ctx, job.id, null);
+  ctx.invalidateQueries(["home"]);
+  return { ok: true, updated: payload.items.length };
+}
+
+async function seedHoldingsOnce(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.meta)
+    .where(eq(schema.meta.key, "holdings_seeded"))
+    .limit(1);
+  if (rows[0]) return;
+  const now = new Date();
+  for (const [index, ref] of INITIAL_HOLDINGS.entries()) {
+    await db
+      .insert(schema.stocks)
+      .values({
+        thscode: ref.thscode,
+        ticker: ref.ticker,
+        name: ref.name,
+        exchange: ref.exchange,
+        assetType: ref.assetType,
+        isFavorite: 0,
+        isHolding: 1,
+        holdingSort: index + 1,
+        createdAt: now,
+      })
+      .onConflictDoUpdate({
+        target: schema.stocks.thscode,
+        set: {
+          name: ref.name,
+          assetType: ref.assetType,
+          isHolding: 1,
+          holdingSort: index + 1,
+        },
+      });
+  }
+  await db
+    .insert(schema.meta)
+    .values({ key: "holdings_seeded", value: now.toISOString() })
+    .onConflictDoNothing();
+}
+
+// One-time migration: legacy favorites （收藏） move into a default watchlist
+// group named 我的自选 so nothing is lost in the rename to 自选.
+async function ensureWatchlist(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.meta)
+    .where(eq(schema.meta.key, "watchlist_seeded"))
+    .limit(1);
+  if (rows[0]) return;
+  const now = new Date();
+  const [group] = await db
+    .insert(schema.watchlistGroups)
+    .values({ name: "我的自选", sort: 1, createdAt: now })
+    .returning();
+  if (group) {
+    const favorites = (await db.select().from(schema.stocks))
+      .filter((row) => row.isFavorite === 1)
+      .sort(
+        (a, b) =>
+          (b.lastViewedAt?.getTime() ?? 0) - (a.lastViewedAt?.getTime() ?? 0),
+      );
+    for (const [index, row] of favorites.entries()) {
+      await db
+        .insert(schema.watchlistMembers)
+        .values({
+          groupId: group.id,
+          thscode: row.thscode,
+          sort: index + 1,
+          createdAt: now,
+        })
+        .onConflictDoNothing();
+    }
+  }
+  await db
+    .insert(schema.meta)
+    .values({ key: "watchlist_seeded", value: now.toISOString() })
+    .onConflictDoNothing();
+}
+
+async function toggleMembership(
+  ctx: Ctx,
+  groupId: number,
+  thscode: string,
+): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const existing = await db
+    .select()
+    .from(schema.watchlistMembers)
+    .where(
+      and(
+        eq(schema.watchlistMembers.groupId, groupId),
+        eq(schema.watchlistMembers.thscode, thscode),
+      ),
+    )
+    .limit(1);
+  let inGroup: boolean;
+  if (existing[0]) {
+    await db
+      .delete(schema.watchlistMembers)
+      .where(
+        and(
+          eq(schema.watchlistMembers.groupId, groupId),
+          eq(schema.watchlistMembers.thscode, thscode),
+        ),
+      );
+    inGroup = false;
+  } else {
+    const members = (await db.select().from(schema.watchlistMembers)).filter(
+      (m) => m.groupId === groupId,
+    );
+    const sort = members.reduce((max, m) => Math.max(max, m.sort), 0) + 1;
+    await db
+      .insert(schema.watchlistMembers)
+      .values({ groupId, thscode, sort })
+      .onConflictDoNothing();
+    inGroup = true;
+  }
+  await syncFavoriteFlag(ctx, thscode);
+  return inGroup;
+}
+
+// stocks.is_favorite mirrors "in at least one watchlist group" for any
+// legacy reader; the groups tables are the source of truth. Only the one
+// affected stock is checked — scanning every stock/member on each toggle
+// made adding a watchlist stock needlessly slow.
+async function syncFavoriteFlag(ctx: Ctx, thscode: string) {
+  const db = ctx.db<typeof schema>();
+  const memberships = await db
+    .select()
+    .from(schema.watchlistMembers)
+    .where(eq(schema.watchlistMembers.thscode, thscode))
+    .limit(1);
+  await db
+    .update(schema.stocks)
+    .set({ isFavorite: memberships[0] ? 1 : 0 })
+    .where(eq(schema.stocks.thscode, thscode));
+}
+
+// ---- jobs ----
+
+type JobKind = "search" | "detail" | "favorites" | "holdings" | "analysis" | "briefing" | "group-briefing";
+const SAVE_ACTION: Record<JobKind, string> = {
+  search: "saveSearchResults",
+  detail: "saveStockDetail",
+  favorites: "saveFavoritePrices",
+  holdings: "saveHoldingPrices",
+  analysis: "saveAnalysis",
+  briefing: "saveBriefing",
+  "group-briefing": "saveGroupBriefing",
+};
+
+async function startJob(
+  ctx: Ctx,
+  kind: JobKind,
+  key: string,
+  message: (jobId: number) => string,
+): Promise<{ id: number; status: "pending" | "failed"; error: string | null }> {
+  const db = ctx.db<typeof schema>();
+  const existing = await db
+    .select()
+    .from(schema.fetchJobs)
+    .where(
+      and(
+        eq(schema.fetchJobs.kind, kind),
+        eq(schema.fetchJobs.jobKey, key),
+        eq(schema.fetchJobs.status, "pending"),
+      ),
+    )
+    .orderBy(desc(schema.fetchJobs.id))
+    .limit(1);
+  const pending = existing[0];
+  if (pending && Date.now() - pending.createdAt.getTime() < JOB_STALE_MS) {
+    return { id: pending.id, status: "pending", error: null };
+  }
+  const [inserted] = await db
+    .insert(schema.fetchJobs)
+    .values({ kind, jobKey: key, status: "pending" })
+    .returning();
+  if (!inserted) throw new Error("取数任务创建失败，请重试。");
+  const result = await ctx.agent.spawnTask(message(inserted.id), {
+    expectsAction: SAVE_ACTION[kind],
+    dedupeKey: `ge-gu-${kind}-${inserted.id}`,
+  });
+  if (!result.ok) {
+    const error = "取数任务没能启动，请稍后再试。";
+    await finishJob(ctx, inserted.id, error);
+    return { id: inserted.id, status: "failed", error };
+  }
+  return { id: inserted.id, status: "pending", error: null };
+}
+
+async function requireJob(ctx: Ctx, jobId: number, kind: JobKind) {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.fetchJobs)
+    .where(eq(schema.fetchJobs.id, jobId))
+    .limit(1);
+  const job = rows[0];
+  if (!job || job.kind !== kind) {
+    throw new Error(`取数任务 ${jobId} 不存在或类型不匹配`);
+  }
+  return job;
+}
+
+async function finishJob(ctx: Ctx, jobId: number, error: string | null) {
+  const db = ctx.db<typeof schema>();
+  await db
+    .update(schema.fetchJobs)
+    .set({
+      status: error ? "failed" : "done",
+      error,
+      finishedAt: new Date(),
+    })
+    .where(eq(schema.fetchJobs.id, jobId));
+}
+
+function decodePayload(payloadFile: string): unknown {
+  const text = Buffer.from(payloadFile, "base64").toString("utf-8");
+  return JSON.parse(text);
+}
+
+async function touchStock(ctx: Ctx, ref: StockRef, viewed: boolean) {
+  const db = ctx.db<typeof schema>();
+  const now = new Date();
+  await db
+    .insert(schema.stocks)
+    .values({
+      thscode: ref.thscode,
+      ticker: ref.ticker,
+      name: ref.name,
+      exchange: ref.exchange,
+      assetType: ref.assetType,
+      isFavorite: 0,
+      lastViewedAt: viewed ? now : null,
+      createdAt: now,
+    })
+    .onConflictDoUpdate({
+      target: schema.stocks.thscode,
+      set: {
+        ticker: ref.ticker,
+        name: ref.name,
+        exchange: ref.exchange,
+        assetType: ref.assetType,
+        ...(viewed ? { lastViewedAt: now } : {}),
+      },
+    });
+}
+
+// ---- agent task messages: a complete script, run verbatim ----
+
+function taskPreamble(jobId: number, saveAction: string, what: string): string {
+  return [
+    `你是「炒股小助手」空间（slug: ge-gu-cha-xun）的取数任务，jobId=${jobId}。任务：${what}。`,
+    "",
+    "严格按下面步骤做，不要做其他事，不要查别的股票，不要编造或修改任何数字，null 原样保留：",
+    `1. 把下面整段 Python 脚本原样写入 /tmp/ge-gu-job-${jobId}.py（不要改动脚本内容）。`,
+    `2. 运行：python3 /tmp/ge-gu-job-${jobId}.py`,
+    `3. 脚本会把结果 JSON 写到 /tmp/ge-gu-job-${jobId}.json。运行成功后，调用空间 ge-gu-cha-xun 的 ${saveAction} 动作，参数为 {"jobId": ${jobId}, "payloadFile": {"$file": "/tmp/ge-gu-job-${jobId}.json"}}。`,
+    "4. 如果脚本运行失败（非零退出），把 stderr 的关键信息作为 error 写进同一个 JSON 文件（格式 {\"error\": \"...\"}，detail 任务则四个板块的 error 都填这个信息、其余字段填空），然后照常调用保存动作，不要重试超过一次。",
+    "5. 保存动作调用完就结束，不要在聊天里汇报行情内容。",
+    "",
+    "脚本如下：",
+    "```python",
+  ].join("\n");
+}
+
+const PY_COMMON = `
+import json, subprocess, sys
+
+HELPER = "/home/hatch/workspace/custom-connectors/custom.tonghuashun-finance-3/bin/hithink.py"
+OUT = sys.argv[0].replace(".py", ".json")
+
+def call(path):
+    out = subprocess.run(["python3", HELPER, path], capture_output=True, text=True, timeout=60)
+    if out.returncode != 0:
+        raise RuntimeError("helper 退出码 %s: %s" % (out.returncode, out.stderr.strip()[-300:]))
+    env = json.loads(out.stdout)
+    if env.get("code") != 0:
+        raise RuntimeError("同花顺接口返回 code %s：%s" % (env.get("code"), env.get("message")))
+    return env.get("data") or {}
+
+def section(fn, empty):
+    try:
+        value = fn()
+        value["error"] = None
+        return value
+    except Exception as e:
+        result = dict(empty)
+        result["error"] = str(e)
+        return result
+
+def save(payload):
+    with open(OUT, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False)
+`;
+
+function searchTaskMessage(jobId: number, query: string): string {
+  const script = `${PY_COMMON}
+from urllib.parse import quote
+try:
+    data = call("/api/meta/tickers/search?q=%s&asset_type=a-share,fund-etf&limit=20" % quote(${JSON.stringify(query)}))
+    items = []
+    for it in data.get("item") or []:
+        code = it.get("thscode") or ""
+        if len(code) == 9 and code[6] == ".":
+            items.append({
+                "thscode": code,
+                "ticker": it.get("ticker"),
+                "name": it.get("name"),
+                "exchange": it.get("exchange"),
+                "assetType": it.get("asset_type") or "a-share",
+                "listDate": it.get("list_date"),
+            })
+    save({"error": None, "items": items})
+except Exception as e:
+    save({"error": str(e), "items": []})
+print("saved", OUT)
+`;
+  return `${taskPreamble(jobId, "saveSearchResults", `用同花顺接口搜索 A 股/ETF「${query}」`)}\n${script}\`\`\``;
+}
+
+function pricesTaskMessage(
+  jobId: number,
+  items: { thscode: string; assetType: string }[],
+  saveAction: string,
+  what: string,
+): string {
+  const script = `${PY_COMMON}
+ITEMS = ${JSON.stringify(items)}
+try:
+    shares = [i["thscode"] for i in ITEMS if i["assetType"] != "fund-etf"]
+    etfs = [i["thscode"] for i in ITEMS if i["assetType"] == "fund-etf"]
+    items = []
+    if shares:
+        data = call("/api/a-share/prices/snapshot?thscodes=%s" % ",".join(shares))
+        items += [{
+            "thscode": it.get("thscode"),
+            "lastPrice": it.get("last_price"),
+            "changePct": it.get("price_change_ratio_pct"),
+        } for it in (data.get("item") or [])]
+    if etfs:
+        data = call("/api/fund/market/snapshot?thscode=%s" % ",".join(etfs))
+        items += [{
+            "thscode": it.get("thscode"),
+            "lastPrice": it.get("last_price"),
+            "changePct": it.get("price_change_ratio_pct"),
+        } for it in (data.get("item") or [])]
+    save({"error": None, "items": items})
+except Exception as e:
+    save({"error": str(e), "items": []})
+print("saved", OUT)
+`;
+  return `${taskPreamble(jobId, saveAction, `${what}（${items.map((i) => i.thscode).join("、")}）`)}\n${script}\`\`\``;
+}
+
+function detailTaskMessage(jobId: number, ref: StockRef): string {
+  const now = Date.now();
+  const start = now - 366 * 24 * 60 * 60 * 1000;
+  const reports = reportCandidates();
+  const script = `${PY_COMMON}
+REF = ${JSON.stringify(ref)}
+CODE = REF["thscode"]
+IS_ETF = REF.get("assetType") == "fund-etf"
+
+def snapshot():
+    if IS_ETF:
+        data = call("/api/fund/market/snapshot?thscode=" + CODE)
+    else:
+        data = call("/api/a-share/prices/snapshot?thscodes=" + CODE)
+    items = data.get("item") or []
+    if not items:
+        raise RuntimeError("接口未返回该股票的行情快照")
+    it = items[0]
+    return {"timestamp": data.get("timestamp"), "item": {
+        "lastPrice": it.get("last_price"),
+        "priceChange": it.get("price_change"),
+        "priceChangeRatioPct": it.get("price_change_ratio_pct"),
+        "openPrice": it.get("open_price"),
+        "highPrice": it.get("high_price"),
+        "lowPrice": it.get("low_price"),
+        "prevPrice": it.get("prev_price"),
+        "volume": it.get("volume"),
+        "turnover": it.get("turnover"),
+    }}
+
+def history():
+    if IS_ETF:
+        data = call("/api/fund/market/historical?thscode=%s&interval=1d&start=%d&end=%d" % (CODE, ${start}, ${now}))
+    else:
+        data = call("/api/a-share/prices/historical?thscode=%s&interval=1d&start=%d&end=%d&adjust=forward" % (CODE, ${start}, ${now}))
+    bars = [{
+        "dateMs": b.get("date_ms"),
+        "open": b.get("open_price"),
+        "high": b.get("high_price"),
+        "low": b.get("low_price"),
+        "close": b.get("close_price"),
+        "volume": b.get("volume"),
+        "turnover": b.get("turnover"),
+    } for b in (data.get("item") or [])]
+    return {"timestamp": data.get("timestamp"), "bars": bars}
+
+def valuation():
+    if IS_ETF:
+        return {"timestamp": None, "item": None}
+    data = call("/api/a-share/valuations/snapshot?thscodes=" + CODE)
+    items = data.get("item") or []
+    item = None
+    if items:
+        it = items[0]
+        item = {
+            "peTtm": it.get("pe_ttm"),
+            "peMrq": it.get("pe_mrq"),
+            "pbMrq": it.get("pb_mrq"),
+            "psTtm": it.get("ps_ttm"),
+            "pcfTtm": it.get("pcf_ttm"),
+        }
+    return {"timestamp": data.get("timestamp"), "item": item}
+
+def financial():
+    if IS_ETF:
+        return {"report": None, "abilities": []}
+    last_error = None
+    empty = None
+    for report in ${JSON.stringify(reports)}:
+        try:
+            data = call("/api/a-share/financials/indicators?thscode=%s&report=%s" % (CODE, report))
+        except Exception as e:
+            last_error = str(e)
+            continue
+        abilities = [{
+            "ability": a.get("ability"),
+            "indicators": [{"indexId": i.get("index_id"), "value": i.get("value")} for i in (a.get("indicators") or [])],
+        } for a in (data.get("abilities") or [])]
+        result = {"report": data.get("report") or report, "abilities": abilities}
+        has_data = any(i["value"] is not None for a in abilities for i in a["indicators"])
+        if has_data:
+            return result
+        if empty is None:
+            empty = result
+    if empty is not None:
+        return empty
+    raise RuntimeError(last_error or "财务指标接口未返回数据")
+
+payload = {
+    "thscode": REF["thscode"],
+    "ticker": REF["ticker"],
+    "name": REF["name"],
+    "exchange": REF["exchange"],
+    "assetType": REF.get("assetType") or "a-share",
+    "snapshot": section(snapshot, {"timestamp": None, "item": None}),
+    "history": section(history, {"timestamp": None, "bars": []}),
+    "valuation": section(valuation, {"timestamp": None, "item": None}),
+    "financial": section(financial, {"report": None, "abilities": []}),
+}
+save(payload)
+print("saved", OUT)
+`;
+  return `${taskPreamble(jobId, "saveStockDetail", `取 ${ref.name}（${ref.thscode}）的行情快照、近一年日K、估值和财务指标`)}\n${script}\`\`\``;
+}
+
+
+// Analysis: the script fetches and reduces real 同花顺 data to compact
+// stats; the agent then writes the analysis strictly from those numbers.
+function analysisTaskMessage(jobId: number, ref: StockRef): string {
+  const now = Date.now();
+  const start = now - 366 * 24 * 60 * 60 * 1000;
+  const reports = reportCandidates();
+  const isEtf = ref.assetType === "fund-etf";
+  const script = `${PY_COMMON}
+import statistics
+REF = ${JSON.stringify(ref)}
+CODE = REF["thscode"]
+IS_ETF = ${isEtf ? "True" : "False"}
+result = {"ref": REF, "errors": {}}
+
+def grab(name, fn):
+    try:
+        result[name] = fn()
+    except Exception as e:
+        result["errors"][name] = str(e)
+
+def snapshot():
+    path = ("/api/fund/market/snapshot?thscode=" if IS_ETF else "/api/a-share/prices/snapshot?thscodes=") + CODE
+    data = call(path)
+    items = data.get("item") or []
+    return {"timestamp": data.get("timestamp"), "item": items[0] if items else None}
+grab("snapshot", snapshot)
+
+def trend():
+    if IS_ETF:
+        data = call("/api/fund/market/historical?thscode=%s&interval=1d&start=%d&end=%d" % (CODE, ${start}, ${now}))
+    else:
+        data = call("/api/a-share/prices/historical?thscode=%s&interval=1d&start=%d&end=%d&adjust=forward" % (CODE, ${start}, ${now}))
+    bars = [b for b in (data.get("item") or []) if b.get("close_price") is not None]
+    closes = [b["close_price"] for b in bars]
+    vols = [b.get("volume") or 0 for b in bars]
+    def ret(n):
+        if len(closes) > n and closes[-1 - n]:
+            return round((closes[-1] / closes[-1 - n] - 1) * 100, 2)
+        return None
+    def ma(n):
+        return round(statistics.mean(closes[-n:]), 4) if len(closes) >= n else None
+    hi, lo = max(closes), min(closes)
+    return {
+        "bars": len(bars),
+        "firstDateMs": bars[0]["date_ms"], "lastDateMs": bars[-1]["date_ms"],
+        "lastClose": closes[-1], "yearHigh": hi, "yearLow": lo,
+        "positionPct": round((closes[-1] - lo) / (hi - lo) * 100, 1) if hi > lo else None,
+        "fromHighPct": round((closes[-1] / hi - 1) * 100, 2),
+        "ret5dPct": ret(5), "ret20dPct": ret(20), "ret60dPct": ret(60),
+        "retYearPct": ret(len(closes) - 1),
+        "ma20": ma(20), "ma60": ma(60),
+        "volRatio20vs60": round(statistics.mean(vols[-20:]) / statistics.mean(vols[-60:]), 2) if len(vols) >= 60 and statistics.mean(vols[-60:]) else None,
+        "recentCloses": closes[-10:],
+    }
+grab("trend", trend)
+
+if not IS_ETF:
+    def valuation():
+        data = call("/api/a-share/valuations/snapshot?thscodes=" + CODE)
+        items = data.get("item") or []
+        return {"timestamp": data.get("timestamp"), "item": items[0] if items else None}
+    grab("valuation", valuation)
+
+    def financial():
+        wanted = ["calculate_operating_income_yoy_growth_ratio","operating_income_yoy_growth_ratio","calculate_parent_holder_net_profit_yoy_growth_ratio","net_profit_yoy_growth_ratio","sale_gross_margin","sale_net_interest_ratio","index_weighted_avg_roe","assets_debt_ratio","net_profit_cash_content","operating_cash_flow_net_divide_income","current_ratio"]
+        for report in ${JSON.stringify(reports)}:
+            data = call("/api/a-share/financials/indicators?thscode=%s&report=%s" % (CODE, report))
+            flat = {}
+            for a in data.get("abilities") or []:
+                for i in a.get("indicators") or []:
+                    if i.get("index_id") in wanted and i.get("value") is not None:
+                        flat[i["index_id"]] = i["value"]
+            if flat:
+                return {"report": data.get("report") or report, "indicators": flat}
+        return {"report": None, "indicators": {}}
+    grab("financial", financial)
+
+    def income():
+        data = call("/api/a-share/financials/income-statements?thscode=%s&period=quarterly&limit=8" % CODE)
+        rows = []
+        for it in data.get("item") or []:
+            rows.append({
+                "fiscalYear": it.get("fiscal_year"), "fiscalPeriod": it.get("fiscal_period"),
+                "periodEndMs": it.get("period_end_ms"), "reportDateMs": it.get("report_date_ms"),
+                "operatingIncome": it.get("operating_income"),
+                "parentNetProfit": it.get("parent_holder_net_profit"),
+                "basicEps": it.get("basic_eps"),
+            })
+        return rows
+    grab("income", income)
+
+    def dragon():
+        data = call("/api/a-share/special-data/dragon-tiger-list")
+        mine = [it for it in (data.get("stock_items") or []) if it.get("thscode") == CODE]
+        return {"tradeDate": data.get("trade_date"), "items": mine}
+    grab("dragonTiger", dragon)
+
+if IS_ETF:
+    def fund_profile():
+        data = call("/api/fund/profile/detail?thscode=" + CODE)
+        items = data.get("item") or []
+        return {"timestamp": data.get("timestamp"), "item": items[0] if items else None}
+    grab("fundProfile", fund_profile)
+
+def news():
+    from urllib.parse import quote
+    data = call("/api/news/stock/timeline-list?thscode=%s&offset=first&size=6" % CODE)
+    return [{"title": i.get("title"), "source": i.get("source"), "publishTimeMs": i.get("publish_time_ms"), "summary": (i.get("summary") or "")[:200]} for i in (data.get("items") or [])]
+grab("news", news)
+
+save(result)
+print("saved", OUT)
+`;
+  return [
+    `你是「炒股小助手」空间（slug: ge-gu-cha-xun）的个股分析任务，jobId=${jobId}。要分析：${ref.name}（${ref.thscode}${isEtf ? "，ETF" : ""}）。`,
+    "",
+    "步骤：",
+    `1. 把下面脚本原样写入 /tmp/ge-gu-job-${jobId}.py 并运行 python3 /tmp/ge-gu-job-${jobId}.py，结果 JSON 在 /tmp/ge-gu-job-${jobId}.json。`,
+    "2. 读这个 JSON。行情/估值/财报/新闻数字只能来自它，errors 里有的板块如实说数据获取失败，不要编造、不要用记忆里的数字补充。income 是近 8 个季度利润表（营收、归母净利润、基本 EPS，均为年初累计口径）。",
+    isEtf
+      ? "3. ETF 不套个股字段：用 fundProfile 和公开资料查清它跟踪什么指数、成分方向（主要行业/代表成分）、规模与费率；profile.sector 写跟踪指数与方向，profile.mainBusiness 写成分方向说明，profile.fairValue 和 profile.shareholders 填 unavailableReason 说明 ETF 不适用个股合理估值/股东户数（查得到基金持有人户数可填 shareholders 并注明来源报告期）。查不到就明说查不到，不要编。"
+      : `3. 补四块资料（详情页要分块展示，每块都要标注来源与日期/报告期，查不到就填 unavailableReason 明说查不到，绝不编造）：(a) 所属板块与同行对比：先用公开资料（网络搜索，优先公司年报、交易所、巨潮资讯、东方财富/同花顺公开页面）查 ${ref.name} 的申万行业与主要概念板块；再用同花顺 helper 取行业成分与同行估值：python3 ${HELPER} '/api/a-share-index/catalog/ths-index-list?tag=industry' 找名称最贴合的同花顺行业指数，python3 ${HELPER} '/api/a-share-index/constituents/ths-stock-list?thscode=<行业指数代码>' 取成分股（确认本股在成分里，不在就换更贴合的行业指数），再分批（每批≤30个代码）python3 ${HELPER} '/api/a-share/valuations/snapshot?thscodes=<逗号分隔成分代码>' 取全部成分估值，算板块 PE(TTM) 中位数（只计 0<PE<200 的成分）和 PB 中位数（只计 PB>0），记样本数；挑 4-6 家代表性同行（知名/规模大的，不含本股）填 peers（名称、代码、PE TTM、PB，数字必须来自这批估值快照）。helper 失败或找不到贴合行业指数时，改用公开资料定同行名单、helper 批量取这几家估值，中位数标注为同行样本中位数。(b) 股东户数：网络搜索最新股东户数及此前 2-4 期（季报/年报披露口径），记报告期、户数、环比变化；优先巨潮/交易所/东方财富股东户数页面，注明来源。户数减少=筹码趋集中、增加=趋分散，结合股价位置一句解读，但不要断言主力进出。(c) 主营业务与营收构成：网络搜索最新年报（或半年报）分产品/分业务收入占比，记报告期与各块占比/金额，通俗一句说明公司主要靠什么赚钱；与 income 的营收规模对得上再写，对不上或查不到占比就只写定性主营并在 unavailableReason 说明占比查不到。(d) 合理估值区间：用脚本数字推导并写清口径——EPS(TTM)≈现价÷PE(TTM)（PE 为正时），每股净资产≈现价÷PB；合理 PE 区间结合归母净利润增速（PEG 大致 0.8-1.2，增速不可持续或为负时下调并说明）、ROE 与板块 PE 中位数（相对板块溢价/折价要有理由：龙头地位、增速、ROE 差异）；合理 PB 区间结合 ROE 与板块 PB 中位数；合理股价区间=EPS(TTM)×合理 PE 区间，并用每股净资产×合理 PB 区间交叉验证、取舍说明。PE 为负或缺失时改用 PB/PS 口径推导并说明，实在无法推导就填 unavailableReason。当前价在区间下方/区间内/上方及偏离中枢百分比要写明，且与 valuationTier 档位一致（明显低于下限才配「低估」，明显高于上限才配「高估」）。`,
+    `4. 写分析 JSON 到 /tmp/ge-gu-analysis-${jobId}.json。用户明确不要逐日涨跌流水。字段：thscode（"${ref.thscode}"）、verdict（一句话总判断，≤60字，点明估值档位——用「低估/合理/偏高/高估」的说法与 valuationTier 一致——与最大风险；无明显风险就说暂无明显风险）、bigNews（大新闻：从 news 里只挑真正重要的——业绩预告/公告、重大合同、政策、股东增减持、融资异动等，逐条写清日期、来源和为什么重要；例行融资买入播报、行业泛泛快评不算大新闻，除非金额异常。没有重要新闻就明说「近期无重大新闻」并一句话带过最新动态。龙虎榜上榜写在这里）、valuation（估值合理性：先给档位结论「低估/合理/偏高/高估」之一，再写合理估值应该是什么——合理 PE/PB 区间与对应合理股价区间、当前价位置——然后给依据：PE TTM/MRQ、PB、PS 当前值，结合营收/归母净利润同比增速（注明报告期）、ROE、毛利率、板块中位数与近一年价格位置判断；没有历史分位数据就明说档位是基于绝对水平、增速与板块对比的判断${isEtf ? "；ETF 写明个股估值不适用，改谈跟踪指数位置与溢价风险，档位写「不适用」" : ""}）、valuationTier（与 valuation 里档位结论完全一致，只能是「低估」「合理」「偏高」「高估」${isEtf ? "「不适用」" : ""}之一）、valuationBasis（一两句档位依据，带关键数字，≤80字）、profile（结构化四块，详情页分块展示，数字与 valuation 正文必须一致）：{fairValue:{peLow,peHigh,pbLow,pbHigh,priceLow,priceHigh,currentPrice（现价，来自 snapshot）,position（当前价相对合理区间的位置一句话，带偏离百分比）,basis（推导依据：EPS/每股净资产取值、增速与 PEG、ROE、板块中位数、溢价折价理由，≤300字）,unavailableReason（无法推导时填原因，其余数字填 null）},sector:{industry（申万行业，如「食品饮料—白酒」）,concepts（主要概念板块数组，≤8个）,sectorName（对比用的同花顺行业指数名或「同行样本」）,sectorPeMedian,sectorPbMedian,sectorSampleSize（中位数样本数）,comparison（这只股在同行里贵还是便宜、为什么，≤250字）,peers:[{name,thscode,peTtm,pbMrq}]（4-6家，不含本股）,source（来源，如「同花顺金融数据 API 行业成分与估值快照；行业分类据公司年报」）,asOf（数据日期）,unavailableReason},shareholders:{count（最新股东户数，户）,prevCount（上一期户数）,changePct（环比变化百分比，带正负）,period（报告期，如「2026年三季报（截至9月30日）」）,trend:[{period,count}]（近几期，旧到新）,interpretation（筹码集中/分散一句解读）,source,asOf,unavailableReason},mainBusiness:{summary（通俗说明主要靠什么营收）,revenueMix:[{name,sharePct（占营收百分比）,revenueText（金额文本，如「约 328 亿元」）}],period（报告期）,source,asOf,unavailableReason}}、riskAnalysis（风险分析：用真实数据支撑，逐条讲清风险是什么、数据依据、什么信号出现说明风险在兑现；确实没有值得提醒的明显风险时明说「暂无明显风险」并一句话说明依据，不要硬凑）、hasRisk（布尔值：有值得提醒的风险填 true，页面标红；暂无明显风险填 false）、risks（字符串数组，hasRisk 为 true 时 2-4 条风险要点短句，为 false 时空数组）、trendBrief（走势背景一两句，不要逐日涨跌）、dataTime（行情数据时间，如 12月14日 10:02，取 snapshot.timestamp 换算 Asia/Shanghai；没有则 null）。中文，数字带单位和正负号。不要给买卖指令，只做信息分析；合理区间是推导估计，要让 basis 看得出是估计而非承诺。`,
+    `5. 调用空间 ge-gu-cha-xun 的 saveAnalysis 动作，参数 {"jobId": ${jobId}, "payloadFile": {"$file": "/tmp/ge-gu-analysis-${jobId}.json"}}。`,
+    "6. 脚本失败时把 {\"error\": \"...\"} 写进同一个分析 JSON 文件再调用 saveAnalysis，不要重试超过一次。保存完结束，不要在聊天里汇报分析内容。",
+    "",
+    "脚本如下：",
+    "```python",
+    script,
+    "```",
+  ].join("\n");
+}
+
+// Briefing （新版式 2026-12-14, user-confirmed, modeled on 平安证券今日早评
+// but holdings-focused): 市场研判 / 重要资讯 / 持仓动向. The script fetches
+// overnight flash news （美股 21107 / A股 21103 / 港股 21105, paged back to the
+// previous trading day's close), per-holding notices, quotes, indices,
+// valuations and dragon-tiger; the agent writes the three sections and saves
+// via saveBriefing. Holdings without important changes are not named.
+function briefingTaskMessage(
+  jobId: number,
+  refs: StockRef[],
+  group?: { groupId: number; groupName: string },
+): string {
+  const scope = group ? `自选组「${group.groupName}」` : "持仓";
+  const thirdSection = group ? "组内动向" : "持仓动向";
+  const saveCall = group
+    ? `saveGroupBriefing 动作，参数：jobId=${jobId}，groupId=${group.groupId}，`
+    : `saveBriefing 动作，参数：jobId=${jobId}，source="manual"，`;
+  const saveName = group ? "saveGroupBriefing" : "saveBriefing";
+  const script = `${PY_COMMON}
+import time
+REFS = ${JSON.stringify(refs)}
+result = {"holdings": REFS, "errors": {}, "generatedAtMs": int(time.time() * 1000)}
+
+def grab(name, fn):
+    try:
+        result[name] = fn()
+    except Exception as e:
+        result["errors"][name] = str(e)
+
+def snapshots():
+    shares = [r["thscode"] for r in REFS if r["assetType"] != "fund-etf"]
+    etfs = [r["thscode"] for r in REFS if r["assetType"] == "fund-etf"]
+    items = []
+    ts = None
+    if shares:
+        data = call("/api/a-share/prices/snapshot?thscodes=%s" % ",".join(shares))
+        ts = data.get("timestamp")
+        items += data.get("item") or []
+    if etfs:
+        data = call("/api/fund/market/snapshot?thscode=%s" % ",".join(etfs))
+        items += data.get("item") or []
+    return {"timestamp": ts, "items": items}
+grab("snapshots", snapshots)
+
+def indices():
+    data = call("/api/a-share-index/prices/snapshot?thscodes=000001.SH,399001.SZ,399006.SZ")
+    return {"timestamp": data.get("timestamp"), "items": data.get("item") or []}
+grab("indices", indices)
+
+def dragon():
+    data = call("/api/a-share/special-data/dragon-tiger-list")
+    codes = {r["thscode"] for r in REFS}
+    return {"tradeDate": data.get("trade_date"),
+            "mine": [it for it in (data.get("stock_items") or []) if it.get("thscode") in codes]}
+grab("dragonTiger", dragon)
+
+def valuations():
+    shares = [r["thscode"] for r in REFS if r["assetType"] != "fund-etf"]
+    if not shares:
+        return {"items": []}
+    data = call("/api/a-share/valuations/snapshot?thscodes=%s" % ",".join(shares))
+    return {"timestamp": data.get("timestamp"), "items": data.get("item") or []}
+grab("valuations", valuations)
+
+# Overnight flash: page each column back to roughly the previous trading
+# day's close (weekend-aware), dedupe across columns (tags overlap heavily).
+def flash():
+    import datetime
+    cst = datetime.timezone(datetime.timedelta(hours=8))
+    now = datetime.datetime.now(cst)
+    cutoff = now.replace(hour=15, minute=0, second=0, microsecond=0)
+    if now < cutoff:
+        cutoff -= datetime.timedelta(days=1)
+    while cutoff.weekday() >= 5:
+        cutoff -= datetime.timedelta(days=1)
+    cutoff_ms = int(cutoff.timestamp() * 1000)
+    seen = {}
+    for tag_id, label in [(21107, "美股"), (21103, "A股"), (21105, "港股")]:
+        seq = "0"
+        for _ in range(8):
+            data = call("/api/news/flash/list?tag_id=%d&seq=%s" % (tag_id, seq))
+            items = data.get("items") or []
+            if not items:
+                break
+            for it in items:
+                t = it.get("create_time_ms") or 0
+                if t >= cutoff_ms and it.get("id") not in seen:
+                    seen[it.get("id")] = {
+                        "column": label,
+                        "title": it.get("title"),
+                        "summary": (it.get("summary") or "")[:160],
+                        "createTimeMs": t,
+                    }
+            seq = items[-1].get("seq") or "0"
+            if (items[-1].get("create_time_ms") or 0) < cutoff_ms:
+                break
+    out = sorted(seen.values(), key=lambda x: x["createTimeMs"], reverse=True)
+    return {"sinceMs": cutoff_ms, "items": out[:160]}
+grab("flash", flash)
+
+def holding_notices():
+    out = {}
+    for r in REFS:
+        if r["assetType"] == "fund-etf":
+            continue
+        code = r["thscode"]
+        try:
+            data = call("/api/news/notice/list?thscode=%s&ctime=0&limit=6&classify=all" % code)
+            out[code] = [{"title": i.get("title"), "date": i.get("date")} for i in (data.get("items") or [])]
+        except Exception as e:
+            out[code] = [{"title": "公告获取失败：" + str(e), "date": None}]
+    return out
+grab("holdingNotices", holding_notices)
+
+def holding_news():
+    out = {}
+    for r in REFS:
+        code = r["thscode"]
+        try:
+            data = call("/api/news/stock/timeline-list?thscode=%s&offset=first&size=3" % code)
+            out[code] = [{"title": i.get("title"), "source": i.get("source"), "publishTimeMs": i.get("publish_time_ms"), "summary": (i.get("summary") or "")[:160]} for i in (data.get("items") or [])]
+        except Exception as e:
+            out[code] = [{"title": "新闻获取失败：" + str(e)}]
+    return out
+grab("holdingNews", holding_news)
+
+save(result)
+print("saved", OUT)
+`;
+  return [
+    `你是「炒股小助手」空间（slug: ge-gu-cha-xun）的${group ? `自选组「${group.groupName}」简报` : "盘前简报"}生成任务，jobId=${jobId}。${scope}共 ${refs.length} 只：${refs.map((r) => `${r.name}${r.thscode}`).join("、")}。`,
+    "",
+    "步骤：",
+    `1. 把下面脚本原样写入 /tmp/ge-gu-job-${jobId}.py 并运行，结果 JSON 在 /tmp/ge-gu-job-${jobId}.json。`,
+    `2. 读这个 JSON。所有事实和数字只能来自它：flash 是前一交易日收盘（flash.sinceMs）之后到现在的快讯（美股/A股/港股三栏已去重），holdingNotices 是${scope}各股最新公告，holdingNews 是个股新闻，snapshots/indices/valuations/dragonTiger 是行情。errors 里的板块如实说明获取失败。不要编造消息面，不要用记忆里的新闻补充；快讯里没有重大外围消息就如实写隔夜外围平静。快照是生成时刻的最新价，按 snapshots.timestamp 与当前 Asia/Shanghai 时间判断是盘前（上一交易日收盘表现）还是盘中，如实表述。`,
+    `3. 调用空间 ge-gu-cha-xun 的 ${saveCall}title（如「12月15日${group ? `${group.groupName}简报` : "盘前简报"}」，Asia/Shanghai 当天日期），summary（一两句市场研判的结论：隔夜消息对今天开盘和${scope}意味着什么），body（正文，严格三段，参考平安证券「今日早评」的骨架但只讲和大盘、${scope}相关的；结论先行、像人说话、不流水账、不逐只列涨跌幅，全文约 600-900 字，一屏到一屏半）：`,
+    `   【一、市场研判】一段话：前一交易日收盘后到今早的国外外围消息（美股、美联储、宏观地缘）加国内重要资讯（政策、经济数据），讲清对今天开盘和${scope}意味着什么，落到${scope}的行业结构上。`,
+    `   【二、重要资讯】从 flash 里挑最重要的几条（通常 3-5 条），编号列出，每条一两句并点明和大盘或${scope}的关系；与${scope}和大盘无关的快讯（个股小消息、币圈、海外个股琐事）不列。全市场公告只有大到影响板块情绪的才顺带提。`,
+    `   【三、${thirdSection}】只有有变化的股票才出现，没变化的不点名。重要公告的标准：会改变公司赚钱能力、估值或让股价明显波动的——业绩预告/财报大幅变脸、重大合同订单、重组并购、控股股东增减持或质押风险、回购注销、立案调查处罚、停牌、核心高管变动、行业政策直击。董事会决议、股东会通知、现金管理、投关记录、会计师变更、回购进展例行播报、融资买入数据都不报。只报前一交易日收盘后（周末则整个周末）的新公告/新闻，旧的长期事项不要重复念。估值和风险只在有新变化或值得提醒时讲一句，不逐只念 PE。全都没变化就只写一句「${group ? "组内无重要变化" : "持仓无重要变化"}。」（可以再补一句长期要盯的风险，但不要逐只陈列）。`,
+    "   结尾一行：数据由同花顺金融数据 API 提供，截至（Asia/Shanghai 日期时间）。不构成投资建议。不要给买卖指令（买入/卖出/加仓/减仓）。",
+    `4. 脚本失败时仍调用 ${saveName}，title 写「${group ? `${group.groupName}简报` : "盘前简报"}生成失败」，summary/body 写明失败原因。保存完结束，不要在聊天里汇报简报内容。`,
+    "",
+    "脚本如下：",
+    "```python",
+    script,
+    "```",
+  ].join("\n");
+}
+
+// Latest report period whose disclosure deadline has passed (Asia/Shanghai),
+// then step back quarter by quarter as fallbacks.
+function reportCandidates(): string[] {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "numeric",
+  }).formatToParts(new Date());
+  const year = Number(parts.find((p) => p.type === "year")?.value ?? 2026);
+  const month = Number(parts.find((p) => p.type === "month")?.value ?? 1);
+  let y = year;
+  let q: number;
+  if (month >= 11) q = 3;
+  else if (month >= 9) q = 2;
+  else if (month >= 5) q = 1;
+  else if (month === 4) {
+    y = year - 1;
+    q = 4;
+  } else {
+    y = year - 1;
+    q = 3;
+  }
+  const candidates: string[] = [];
+  for (let i = 0; i < 6; i += 1) {
+    candidates.push(`${y}-${q}`);
+    q -= 1;
+    if (q === 0) {
+      q = 4;
+      y -= 1;
+    }
+  }
+  return candidates;
+}
+
+// Referenced in task messages; kept for documentation of the entry point.
+void HELPER;

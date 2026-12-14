@@ -1,0 +1,3747 @@
+import { useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent, type ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+import { api, type ApiResponse } from "./api";
+
+const FIELDS = actionFields<typeof Actions>();
+
+type Home = ApiResponse<typeof api, "getHome">;
+type HomeStock = Home["favorites"][number];
+type Detail = NonNullable<ApiResponse<typeof api, "getStockDetail">["detail"]>;
+type SearchItem = ApiResponse<typeof api, "searchStocks">["items"][number];
+type Analysis = NonNullable<ApiResponse<typeof api, "getAnalysis">["analysis"]>;
+type Briefing = NonNullable<Home["latestBriefing"]>;
+type WatchlistGroup = Home["groups"][number];
+type TabKey = "holdings" | "recent" | number;
+
+interface StockRef {
+  thscode: string;
+  ticker: string;
+  name: string;
+  exchange: string | null;
+  assetType: string;
+}
+
+// The current tab / open stock / search state survive a page refresh or
+// remount (sessionStorage, 15-minute window) so an operation never dumps
+// the user back on the holdings tab. State is only ever restored from
+// this device's own session, never from the server.
+const UI_STATE_KEY = "ge-gu-ui-v1";
+const UI_STATE_MAX_AGE_MS = 15 * 60 * 1000;
+
+interface UiState {
+  tab: TabKey;
+  selected: StockRef | null;
+  input: string;
+  searchItems: SearchItem[] | null;
+  pickerFor: StockRef | null;
+  scrollY: number;
+  ts: number;
+}
+
+function loadUiState(): UiState | null {
+  try {
+    const raw = sessionStorage.getItem(UI_STATE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<UiState>;
+    if (
+      typeof parsed.ts !== "number" ||
+      Date.now() - parsed.ts > UI_STATE_MAX_AGE_MS
+    ) {
+      return null;
+    }
+    const tab: TabKey =
+      parsed.tab === "recent" ||
+      (typeof parsed.tab === "number" && parsed.tab > 0)
+        ? parsed.tab
+        : "holdings";
+    const ref = (value: unknown): StockRef | null => {
+      if (!value || typeof value !== "object") return null;
+      const v = value as Record<string, unknown>;
+      if (typeof v.thscode !== "string" || typeof v.name !== "string") {
+        return null;
+      }
+      return {
+        thscode: v.thscode,
+        ticker: typeof v.ticker === "string" ? v.ticker : v.thscode.slice(0, 6),
+        name: v.name,
+        exchange: typeof v.exchange === "string" ? v.exchange : null,
+        assetType: typeof v.assetType === "string" ? v.assetType : "a-share",
+      };
+    };
+    return {
+      tab,
+      selected: ref(parsed.selected),
+      input: typeof parsed.input === "string" ? parsed.input : "",
+      searchItems: Array.isArray(parsed.searchItems)
+        ? (parsed.searchItems as SearchItem[])
+        : null,
+      pickerFor: ref(parsed.pickerFor),
+      scrollY: typeof parsed.scrollY === "number" ? parsed.scrollY : 0,
+      ts: parsed.ts,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveUiState(state: Omit<UiState, "ts">) {
+  try {
+    sessionStorage.setItem(
+      UI_STATE_KEY,
+      JSON.stringify({ ...state, ts: Date.now() }),
+    );
+  } catch {
+    // Storage unavailable (sandboxed frame): in-memory state still works.
+  }
+}
+
+// Small inline spinner for operations that truly wait on the network.
+// Optimistic operations flip their state immediately and only show this
+// as a subtle "saving" hint.
+function Spinner({ label }: { label: string }) {
+  return (
+    <span
+      role="status"
+      aria-label={label}
+      className="inline-block h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent align-[-2px] motion-reduce:animate-none"
+    />
+  );
+}
+
+// ---- optimistic home-cache updates ----
+// Mutations update the cached home data immediately; the server call only
+// confirms. On failure the snapshot is restored and home is refetched.
+
+function findCachedStock(home: Home, thscode: string): HomeStock | null {
+  return (
+    home.holdings.find((s) => s.thscode === thscode) ??
+    home.recent.find((s) => s.thscode === thscode) ??
+    home.groups.flatMap((g) => g.stocks).find((s) => s.thscode === thscode) ??
+    null
+  );
+}
+
+function stockFromRef(
+  home: Home,
+  ref: StockRef,
+  groupIds: number[],
+  isHolding: boolean,
+): HomeStock {
+  const cached = findCachedStock(home, ref.thscode);
+  return {
+    thscode: ref.thscode,
+    ticker: ref.ticker,
+    name: ref.name,
+    exchange: ref.exchange,
+    assetType: ref.assetType,
+    isFavorite: groupIds.length > 0,
+    isHolding,
+    lastViewedAt: cached?.lastViewedAt ?? null,
+    favLastPrice: cached?.favLastPrice ?? null,
+    favChangePct: cached?.favChangePct ?? null,
+    favUpdatedAt: cached?.favUpdatedAt ?? null,
+    groupIds,
+  };
+}
+
+// Rewrite every copy of one stock (holdings / favorites / recent / group
+// lists) so membership flags stay consistent across tabs.
+function mapStockEverywhere(
+  home: Home,
+  thscode: string,
+  update: (stock: HomeStock) => HomeStock,
+): Home {
+  const mapList = (list: HomeStock[]) =>
+    list.map((s) => (s.thscode === thscode ? update(s) : s));
+  return {
+    ...home,
+    holdings: mapList(home.holdings),
+    favorites: mapList(home.favorites),
+    recent: mapList(home.recent),
+    groups: home.groups.map((g) => ({ ...g, stocks: mapList(g.stocks) })),
+  };
+}
+
+export function App() {
+  const queryClient = useQueryClient();
+  // Restore where the user was (tab, open stock, search) if the page was
+  // refreshed or remounted moments ago; a fresh open starts on holdings.
+  const [initialUi] = useState<UiState | null>(() => loadUiState());
+  const [input, setInput] = useState(initialUi?.input ?? "");
+  const [inputError, setInputError] = useState("");
+  const [selected, setSelected] = useState<StockRef | null>(
+    initialUi?.selected ?? null,
+  );
+  const [searchItems, setSearchItems] = useState<SearchItem[] | null>(
+    initialUi?.searchItems ?? null,
+  );
+  const [searchNote, setSearchNote] = useState("");
+  const [pendingSearch, setPendingSearch] = useState<{ jobId: number; query: string } | null>(null);
+  const [detailData, setDetailData] = useState<Detail | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [pendingDetail, setPendingDetail] = useState<{ jobId: number; ref: StockRef } | null>(null);
+  const [pendingPriceJob, setPendingPriceJob] = useState<number | null>(null);
+  const [pendingBriefingJob, setPendingBriefingJob] = useState<number | null>(null);
+  const [briefingError, setBriefingError] = useState<string | null>(null);
+  const [analysisData, setAnalysisData] = useState<Analysis | null>(null);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [pendingAnalysis, setPendingAnalysis] = useState<{ jobId: number; ref: StockRef } | null>(null);
+  const handledJobs = useRef(new Set<number>());
+  const [activeTab, setActiveTab] = useState<TabKey>(
+    initialUi?.tab ?? "holdings",
+  );
+  // In-flight optimistic operations, for subtle saving spinners.
+  const [pendingToggles, setPendingToggles] = useState<Set<string>>(
+    new Set(),
+  );
+  const [pendingHoldings, setPendingHoldings] = useState<Set<string>>(
+    new Set(),
+  );
+  const [opError, setOpError] = useState<string | null>(null);
+  const priceRecheckArmed = useRef(false);
+  const [showCreateGroup, setShowCreateGroup] = useState(false);
+  const [newGroupName, setNewGroupName] = useState("");
+  const [createGroupError, setCreateGroupError] = useState("");
+  const [groupActionError, setGroupActionError] = useState<{
+    groupId: number;
+    message: string;
+  } | null>(null);
+  const [pickerFor, setPickerFor] = useState<StockRef | null>(
+    initialUi?.pickerFor ?? null,
+  );
+  const [pendingGroupBriefing, setPendingGroupBriefing] = useState<{
+    jobId: number;
+    groupId: number;
+  } | null>(null);
+  const [groupBriefingError, setGroupBriefingError] = useState<{
+    groupId: number;
+    message: string;
+  } | null>(null);
+  const [showGroupSort, setShowGroupSort] = useState(false);
+  const [groupSortError, setGroupSortError] = useState<string | null>(null);
+
+  const home = useQuery({
+    queryKey: ["home"],
+    queryFn: () => api.getHome({}),
+    // Refetch on invalidation (background job finished) or after a minute,
+    // not on every window focus.
+    staleTime: 60 * 1000,
+  });
+
+  // Persist the current position so a refresh/remount lands back here,
+  // not on the holdings tab. Temporary optimistic group ids (negative)
+  // are never persisted.
+  const scrollYRef = useRef(initialUi?.scrollY ?? 0);
+  useEffect(() => {
+    saveUiState({
+      tab: typeof activeTab === "number" && activeTab < 0 ? "holdings" : activeTab,
+      selected,
+      input,
+      searchItems,
+      pickerFor,
+      scrollY: scrollYRef.current,
+    });
+  }, [activeTab, selected, input, searchItems, pickerFor]);
+  useEffect(() => {
+    let timer: number | undefined;
+    const onScroll = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        scrollYRef.current = window.scrollY;
+        saveUiState({
+          tab:
+            typeof activeTab === "number" && activeTab < 0
+              ? "holdings"
+              : activeTab,
+          selected,
+          input,
+          searchItems,
+          pickerFor,
+          scrollY: scrollYRef.current,
+        });
+      }, 250);
+    };
+    const keepAlive = window.setInterval(() => {
+      saveUiState({
+        tab:
+          typeof activeTab === "number" && activeTab < 0
+            ? "holdings"
+            : activeTab,
+        selected,
+        input,
+        searchItems,
+        pickerFor,
+        scrollY: scrollYRef.current,
+      });
+    }, 60 * 1000);
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      window.clearTimeout(timer);
+      window.clearInterval(keepAlive);
+      window.removeEventListener("scroll", onScroll);
+    };
+  }, [activeTab, selected, input, searchItems, pickerFor]);
+
+  // One batched price refresh for holdings + watchlist together (they
+  // share the same price columns); the server skips it when everything
+  // is fresh and reuses an already-running price job.
+  const refreshPrices = useMutation({
+    mutationFn: (force: boolean) => api.refreshPrices({ force }),
+    onSuccess: (data) => {
+      if (data.status === "pending" && data.jobId) {
+        setPendingPriceJob(data.jobId);
+      }
+    },
+    onError: () => {},
+  });
+  const refreshedOnce = useRef(false);
+  useEffect(() => {
+    if (refreshedOnce.current) return;
+    refreshedOnce.current = true;
+    refreshPrices.mutate(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const priceJob = useQuery({
+    queryKey: ["job", pendingPriceJob ?? 0],
+    queryFn: () => api.getJob({ jobId: pendingPriceJob as number }),
+    enabled: pendingPriceJob !== null,
+    refetchInterval: 3000,
+  });
+  useEffect(() => {
+    const job = priceJob.data;
+    if (!job || job.status === "pending" || handledJobs.current.has(job.jobId)) return;
+    handledJobs.current.add(job.jobId);
+    setPendingPriceJob(null);
+    queryClient.invalidateQueries({ queryKey: ["home"] });
+    // A stock added while this job was running was not in its batch;
+    // check once more so its price fills in without another manual refresh.
+    if (job.status === "done" && priceRecheckArmed.current) {
+      priceRecheckArmed.current = false;
+      refreshPrices.mutate(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [priceJob.data, queryClient]);
+
+  // After adding a stock, fill in its price in the background. If a price
+  // job is already running it will not include the new stock, so arm a
+  // single recheck when it finishes.
+  function refreshPricesAfterAdd() {
+    if (pendingPriceJob !== null) priceRecheckArmed.current = true;
+    refreshPrices.mutate(false);
+  }
+
+  const generateBriefing = useMutation({
+    mutationFn: () => api.generateBriefing({}),
+    onSuccess: (data) => {
+      if (data.status === "pending" && data.jobId) {
+        setBriefingError(null);
+        setPendingBriefingJob(data.jobId);
+      } else if (data.status === "failed") {
+        setBriefingError(data.error ?? "简报生成任务启动失败，请重试。");
+      }
+    },
+    onError: (error) =>
+      setBriefingError(error instanceof Error ? error.message : String(error)),
+  });
+  const briefingJob = useQuery({
+    queryKey: ["job", pendingBriefingJob ?? 0],
+    queryFn: () => api.getJob({ jobId: pendingBriefingJob as number }),
+    enabled: pendingBriefingJob !== null,
+    refetchInterval: 4000,
+  });
+  useEffect(() => {
+    const job = briefingJob.data;
+    if (!job || job.status === "pending" || handledJobs.current.has(job.jobId)) return;
+    handledJobs.current.add(job.jobId);
+    setPendingBriefingJob(null);
+    if (job.status === "failed") {
+      setBriefingError(job.error ?? "简报生成失败，请重试。");
+    }
+    queryClient.invalidateQueries({ queryKey: ["home"] });
+  }, [briefingJob.data, queryClient]);
+
+  // Group operations are optimistic: the tab/list updates the moment the
+  // user taps, the server call only confirms. No home refetch on success,
+  // so the current tab, scroll position and open stock never reset.
+  const createGroup = useMutation({
+    mutationFn: (args: { name: string; tempId: number }) =>
+      api.createGroup({ name: args.name }),
+    onMutate: (args) => {
+      const previous = queryClient.getQueryData<Home>(["home"]);
+      const previousTab = activeTab;
+      queryClient.setQueryData<Home>(["home"], (old) =>
+        old
+          ? {
+              ...old,
+              groups: [
+                ...old.groups,
+                { id: args.tempId, name: args.name, stocks: [], latestBriefing: null },
+              ],
+            }
+          : old,
+      );
+      setCreateGroupError("");
+      setNewGroupName("");
+      setShowCreateGroup(false);
+      setSelected(null);
+      setActiveTab(args.tempId);
+      return { previous, previousTab };
+    },
+    onSuccess: (data, args) => {
+      queryClient.setQueryData<Home>(["home"], (old) =>
+        old
+          ? {
+              ...old,
+              groups: old.groups.map((g) =>
+                g.id === args.tempId ? { ...g, id: data.id, name: data.name } : g,
+              ),
+            }
+          : old,
+      );
+      setActiveTab((tab) => (tab === args.tempId ? data.id : tab));
+    },
+    onError: (error, _args, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(["home"], context.previous);
+      }
+      if (context) setActiveTab(context.previousTab);
+      setShowCreateGroup(true);
+      setCreateGroupError(
+        error instanceof Error ? error.message : String(error),
+      );
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+    },
+  });
+  const createGroupAndAdd = useMutation({
+    mutationFn: async (args: { name: string; ref: StockRef; tempId: number }) => {
+      const group = await api.createGroup({ name: args.name });
+      await api.toggleGroupMember({ groupId: group.id, ...args.ref });
+      return group;
+    },
+    onMutate: (args) => {
+      const previous = queryClient.getQueryData<Home>(["home"]);
+      queryClient.setQueryData<Home>(["home"], (old) => {
+        if (!old) return old;
+        const cached = findCachedStock(old, args.ref.thscode);
+        const groupIds = [...(cached?.groupIds ?? []), args.tempId];
+        const stock = stockFromRef(
+          old,
+          args.ref,
+          groupIds,
+          cached?.isHolding ?? false,
+        );
+        const withFlags = mapStockEverywhere(old, args.ref.thscode, (s) => ({
+          ...s,
+          groupIds,
+          isFavorite: true,
+        }));
+        return {
+          ...withFlags,
+          groups: [
+            ...withFlags.groups,
+            {
+              id: args.tempId,
+              name: args.name,
+              stocks: [stock],
+              latestBriefing: null,
+            },
+          ],
+        };
+      });
+      setCreateGroupError("");
+      return { previous };
+    },
+    onSuccess: (data, args) => {
+      // Swap the temporary id for the real one everywhere it appears.
+      queryClient.setQueryData<Home>(["home"], (old) => {
+        if (!old) return old;
+        const swap = (s: HomeStock): HomeStock => ({
+          ...s,
+          groupIds: s.groupIds.map((id) => (id === args.tempId ? data.id : id)),
+        });
+        return {
+          ...old,
+          holdings: old.holdings.map(swap),
+          favorites: old.favorites.map(swap),
+          recent: old.recent.map(swap),
+          groups: old.groups.map((g) => ({
+            ...g,
+            id: g.id === args.tempId ? data.id : g.id,
+            name: g.id === args.tempId ? data.name : g.name,
+            stocks: g.stocks.map(swap),
+          })),
+        };
+      });
+      setActiveTab((tab) => (tab === args.tempId ? data.id : tab));
+      refreshPricesAfterAdd();
+    },
+    onError: (error, _args, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(["home"], context.previous);
+      }
+      setCreateGroupError(
+        error instanceof Error ? error.message : String(error),
+      );
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+    },
+  });
+  const renameGroup = useMutation({
+    mutationFn: (args: { groupId: number; name: string }) =>
+      api.renameGroup(args),
+    onMutate: (args) => {
+      const previous = queryClient.getQueryData<Home>(["home"]);
+      queryClient.setQueryData<Home>(["home"], (old) =>
+        old
+          ? {
+              ...old,
+              groups: old.groups.map((g) =>
+                g.id === args.groupId ? { ...g, name: args.name } : g,
+              ),
+            }
+          : old,
+      );
+      return { previous };
+    },
+    onSuccess: () => setGroupActionError(null),
+    onError: (error, args, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(["home"], context.previous);
+      }
+      setGroupActionError({
+        groupId: args.groupId,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+    },
+  });
+  const deleteGroup = useMutation({
+    mutationFn: (groupId: number) => api.deleteGroup({ groupId }),
+    onMutate: (groupId) => {
+      const previous = queryClient.getQueryData<Home>(["home"]);
+      const previousTab = activeTab;
+      queryClient.setQueryData<Home>(["home"], (old) => {
+        if (!old) return old;
+        const strip = (s: HomeStock): HomeStock => {
+          const groupIds = s.groupIds.filter((id) => id !== groupId);
+          return { ...s, groupIds, isFavorite: groupIds.length > 0 };
+        };
+        return {
+          ...old,
+          holdings: old.holdings.map(strip),
+          favorites: old.favorites.filter((s) =>
+            s.groupIds.some((id) => id !== groupId),
+          ).map(strip),
+          recent: old.recent.map(strip),
+          groups: old.groups
+            .filter((g) => g.id !== groupId)
+            .map((g) => ({ ...g, stocks: g.stocks.map(strip) })),
+        };
+      });
+      // The group being viewed is gone; holdings is the only sensible tab.
+      if (activeTab === groupId) setActiveTab("holdings");
+      return { previous, previousTab };
+    },
+    onSuccess: () => setGroupActionError(null),
+    onError: (error, groupId, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(["home"], context.previous);
+      }
+      if (context) setActiveTab(context.previousTab);
+      setGroupActionError({
+        groupId,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+    },
+  });
+  const toggleGroupMember = useMutation({
+    mutationFn: (args: { groupId: number; ref: StockRef }) =>
+      api.toggleGroupMember({ groupId: args.groupId, ...args.ref }),
+    onMutate: (args) => {
+      const key = `${args.groupId}:${args.ref.thscode}`;
+      setPendingToggles((prev) => new Set(prev).add(key));
+      setOpError(null);
+      const previous = queryClient.getQueryData<Home>(["home"]);
+      let added = false;
+      queryClient.setQueryData<Home>(["home"], (old) => {
+        if (!old) return old;
+        const group = old.groups.find((g) => g.id === args.groupId);
+        if (!group) return old;
+        const inGroup = group.stocks.some(
+          (s) => s.thscode === args.ref.thscode,
+        );
+        added = !inGroup;
+        const cached = findCachedStock(old, args.ref.thscode);
+        const groupIds = inGroup
+          ? (cached?.groupIds ?? []).filter((id) => id !== args.groupId)
+          : [...(cached?.groupIds ?? []), args.groupId];
+        const withFlags = mapStockEverywhere(old, args.ref.thscode, (s) => ({
+          ...s,
+          groupIds,
+          isFavorite: groupIds.length > 0,
+        }));
+        return {
+          ...withFlags,
+          favorites: inGroup
+            ? withFlags.favorites.filter(
+                (s) => s.thscode !== args.ref.thscode || groupIds.length > 0,
+              )
+            : withFlags.favorites.some((s) => s.thscode === args.ref.thscode)
+              ? withFlags.favorites
+              : [
+                  ...withFlags.favorites,
+                  stockFromRef(
+                    old,
+                    args.ref,
+                    groupIds,
+                    cached?.isHolding ?? false,
+                  ),
+                ],
+          groups: withFlags.groups.map((g) =>
+            g.id !== args.groupId
+              ? g
+              : {
+                  ...g,
+                  stocks: inGroup
+                    ? g.stocks.filter((s) => s.thscode !== args.ref.thscode)
+                    : [
+                        ...g.stocks,
+                        stockFromRef(
+                          old,
+                          args.ref,
+                          groupIds,
+                          cached?.isHolding ?? false,
+                        ),
+                      ],
+                },
+          ),
+        };
+      });
+      return { previous, added };
+    },
+    onSuccess: (data) => {
+      if (data.inGroup) refreshPricesAfterAdd();
+    },
+    onError: (error, args, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(["home"], context.previous);
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      setGroupActionError({ groupId: args.groupId, message });
+      setOpError(`自选更新失败：${message}`);
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+    },
+    onSettled: (_data, _error, args) => {
+      const key = `${args.groupId}:${args.ref.thscode}`;
+      setPendingToggles((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+    },
+  });
+  const generateGroupBriefing = useMutation({
+    mutationFn: (groupId: number) => api.generateGroupBriefing({ groupId }),
+    onSuccess: (data, groupId) => {
+      if (data.status === "pending" && data.jobId) {
+        setGroupBriefingError(null);
+        setPendingGroupBriefing({ jobId: data.jobId, groupId });
+      } else if (data.status === "failed") {
+        setGroupBriefingError({
+          groupId,
+          message: data.error ?? "简报生成任务启动失败，请重试。",
+        });
+      }
+    },
+    onError: (error, groupId) =>
+      setGroupBriefingError({
+        groupId,
+        message: error instanceof Error ? error.message : String(error),
+      }),
+  });
+  // Reordering is optimistic: the home cache is rearranged immediately and
+  // the server persists the same order; a failure resyncs from the server.
+  const reorderGroups = useMutation({
+    mutationFn: (groupIds: number[]) => api.reorderGroups({ groupIds }),
+    onError: (error) => {
+      setGroupSortError(
+        `分组排序保存失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+    },
+  });
+  const reorderGroupMembers = useMutation({
+    mutationFn: (args: { groupId: number; thscodes: string[] }) =>
+      api.reorderGroupMembers(args),
+    onError: (error, args) => {
+      setGroupActionError({
+        groupId: args.groupId,
+        message: `股票排序保存失败：${error instanceof Error ? error.message : String(error)}`,
+      });
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+    },
+  });
+
+  const groupBriefingJob = useQuery({
+    queryKey: ["job", pendingGroupBriefing?.jobId ?? 0],
+    queryFn: () => api.getJob({ jobId: pendingGroupBriefing?.jobId as number }),
+    enabled: pendingGroupBriefing !== null,
+    refetchInterval: 4000,
+  });
+  useEffect(() => {
+    const job = groupBriefingJob.data;
+    if (!job || job.status === "pending" || handledJobs.current.has(job.jobId)) return;
+    handledJobs.current.add(job.jobId);
+    const groupId = pendingGroupBriefing?.groupId;
+    setPendingGroupBriefing(null);
+    if (job.status === "failed" && groupId !== undefined) {
+      setGroupBriefingError({
+        groupId,
+        message: job.error ?? "简报生成失败，请重试。",
+      });
+    }
+    queryClient.invalidateQueries({ queryKey: ["home"] });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [groupBriefingJob.data, queryClient]);
+
+  const search = useMutation({
+    mutationFn: (q: string) => api.searchStocks({ q }),
+    onSuccess: (data) => {
+      if (data.status === "pending" && data.jobId) {
+        setSearchItems(null);
+        setPendingSearch({ jobId: data.jobId, query: data.query });
+        setSearchNote(`正在通过同花顺搜索「${data.query}」，稍等片刻…`);
+        return;
+      }
+      if (data.status === "failed") {
+        setSearchItems(null);
+        setSearchNote(`搜索失败：${data.error ?? "取数任务失败"}，请重试。`);
+        return;
+      }
+      setSearchItems(data.items);
+      setSearchNote(
+        data.items.length === 0
+          ? `没有找到与「${data.query}」匹配的 A 股，换个代码或名称试试。`
+          : data.fromCache && data.fetchedAt
+            ? `共 ${data.items.length} 只 · 搜索结果缓存于 ${fmtDateTime(data.fetchedAt)}`
+            : `共 ${data.items.length} 只`,
+      );
+    },
+    onError: (error) => {
+      setSearchItems(null);
+      setSearchNote(`搜索失败：${error instanceof Error ? error.message : String(error)}`);
+    },
+  });
+
+  const searchJob = useQuery({
+    queryKey: ["job", pendingSearch?.jobId ?? 0],
+    queryFn: () => api.getJob({ jobId: pendingSearch?.jobId as number }),
+    enabled: pendingSearch !== null,
+    refetchInterval: 3000,
+  });
+  useEffect(() => {
+    const job = searchJob.data;
+    if (!job || job.status === "pending" || handledJobs.current.has(job.jobId)) return;
+    handledJobs.current.add(job.jobId);
+    const query = pendingSearch?.query;
+    setPendingSearch(null);
+    if (job.status === "failed") {
+      setSearchNote(`搜索失败：${job.error ?? "取数任务失败"}，请重试。`);
+    } else if (query) {
+      search.mutate(query);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchJob.data]);
+
+  const startDetail = useMutation({
+    mutationFn: (args: { ref: StockRef; force: boolean }) =>
+      api.getStockDetail({ ...args.ref, force: args.force }),
+    onSuccess: (data, args) => {
+      if (data.detail) setDetailData(data.detail);
+      if (data.status === "pending" && data.jobId) {
+        setDetailError(null);
+        setPendingDetail({ jobId: data.jobId, ref: args.ref });
+      } else if (data.status === "failed") {
+        setDetailError(data.error ?? "取数任务失败，请重试。");
+      } else {
+        setDetailError(null);
+        queryClient.invalidateQueries({ queryKey: ["home"] });
+      }
+    },
+    onError: (error) => {
+      setDetailError(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  const detailJob = useQuery({
+    queryKey: ["job", pendingDetail?.jobId ?? 0],
+    queryFn: () => api.getJob({ jobId: pendingDetail?.jobId as number }),
+    enabled: pendingDetail !== null,
+    refetchInterval: 3000,
+  });
+  useEffect(() => {
+    const job = detailJob.data;
+    if (!job || job.status === "pending" || handledJobs.current.has(job.jobId)) return;
+    handledJobs.current.add(job.jobId);
+    const ref = pendingDetail?.ref;
+    setPendingDetail(null);
+    if (job.status === "failed") {
+      setDetailError(job.error ?? "取数任务失败，请点刷新重试。");
+    } else if (ref) {
+      startDetail.mutate({ ref, force: false });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailJob.data]);
+
+  const startAnalysis = useMutation({
+    mutationFn: (args: { ref: StockRef; force: boolean }) =>
+      api.getAnalysis({ ...args.ref, force: args.force }),
+    onSuccess: (data, args) => {
+      if (data.analysis) setAnalysisData(data.analysis);
+      if (data.status === "pending" && data.jobId) {
+        setAnalysisError(null);
+        setPendingAnalysis({ jobId: data.jobId, ref: args.ref });
+      } else if (data.status === "failed") {
+        setAnalysisError(data.error ?? "分析生成失败，请重试。");
+      } else {
+        setAnalysisError(null);
+      }
+    },
+    onError: (error) => {
+      setAnalysisError(error instanceof Error ? error.message : String(error));
+    },
+  });
+  const analysisJob = useQuery({
+    queryKey: ["job", pendingAnalysis?.jobId ?? 0],
+    queryFn: () => api.getJob({ jobId: pendingAnalysis?.jobId as number }),
+    enabled: pendingAnalysis !== null,
+    refetchInterval: 4000,
+  });
+  useEffect(() => {
+    const job = analysisJob.data;
+    if (!job || job.status === "pending" || handledJobs.current.has(job.jobId)) return;
+    handledJobs.current.add(job.jobId);
+    const ref = pendingAnalysis?.ref;
+    setPendingAnalysis(null);
+    if (job.status === "failed") {
+      setAnalysisError(job.error ?? "分析生成失败，请点重新分析重试。");
+    } else if (ref) {
+      startAnalysis.mutate({ ref, force: false });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [analysisJob.data]);
+  const analysisLoading = startAnalysis.isPending || pendingAnalysis !== null;
+
+  const detailLoading = startDetail.isPending || pendingDetail !== null;
+
+  const toggleHolding = useMutation({
+    mutationFn: (ref: StockRef) => api.toggleHolding(ref),
+    onMutate: (ref) => {
+      setPendingHoldings((prev) => new Set(prev).add(ref.thscode));
+      setOpError(null);
+      const previous = queryClient.getQueryData<Home>(["home"]);
+      queryClient.setQueryData<Home>(["home"], (old) => {
+        if (!old) return old;
+        const cached = findCachedStock(old, ref.thscode);
+        const isHolding = !(cached?.isHolding ?? false);
+        const withFlags = mapStockEverywhere(old, ref.thscode, (s) => ({
+          ...s,
+          isHolding,
+        }));
+        return {
+          ...withFlags,
+          holdings: isHolding
+            ? [
+                ...withFlags.holdings,
+                stockFromRef(old, ref, cached?.groupIds ?? [], true),
+              ]
+            : withFlags.holdings.filter((s) => s.thscode !== ref.thscode),
+        };
+      });
+      return { previous };
+    },
+    onSuccess: (data) => {
+      if (data.isHolding) refreshPricesAfterAdd();
+    },
+    onError: (error, _ref, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(["home"], context.previous);
+      }
+      setOpError(
+        `持仓更新失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+    },
+    onSettled: (_data, _error, ref) => {
+      setPendingHoldings((prev) => {
+        const next = new Set(prev);
+        next.delete(ref.thscode);
+        return next;
+      });
+    },
+  });
+
+  const clearRecent = useMutation({
+    mutationFn: () => api.clearRecent({}),
+    onMutate: () => {
+      const previous = queryClient.getQueryData<Home>(["home"]);
+      queryClient.setQueryData<Home>(["home"], (old) =>
+        old ? { ...old, recent: [] } : old,
+      );
+      return { previous };
+    },
+    onError: (error, _args, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(["home"], context.previous);
+      }
+      setOpError(
+        `清空最近查询失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+    },
+  });
+
+  // If the page was refreshed while a stock was open, reload its detail
+  // and analysis so the user lands back on the same stock page.
+  const restoredDetailOnce = useRef(false);
+  useEffect(() => {
+    if (restoredDetailOnce.current) return;
+    restoredDetailOnce.current = true;
+    if (initialUi?.selected) {
+      startDetail.mutate({ ref: initialUi.selected, force: false });
+      startAnalysis.mutate({ ref: initialUi.selected, force: false });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Restore scroll position once content is back; abandon if the user
+  // starts scrolling themselves first.
+  const pendingScrollRestore = useRef(
+    initialUi && initialUi.scrollY > 0 ? initialUi.scrollY : null,
+  );
+  useEffect(() => {
+    if (pendingScrollRestore.current === null) return;
+    if (!home.data) return;
+    if (selected && !detailData && !detailError) return;
+    const y = pendingScrollRestore.current;
+    pendingScrollRestore.current = null;
+    requestAnimationFrame(() => window.scrollTo({ top: y }));
+  }, [home.data, detailData, detailError, selected]);
+  useEffect(() => {
+    const cancel = () => {
+      pendingScrollRestore.current = null;
+    };
+    window.addEventListener("touchstart", cancel, { passive: true });
+    window.addEventListener("wheel", cancel, { passive: true });
+    return () => {
+      window.removeEventListener("touchstart", cancel);
+      window.removeEventListener("wheel", cancel);
+    };
+  }, []);
+
+  const groups = home.data?.groups ?? [];
+  const memberGroupIds = useMemo(() => {
+    const map = new Map<string, Set<number>>();
+    for (const group of home.data?.groups ?? []) {
+      for (const stock of group.stocks) {
+        const set = map.get(stock.thscode) ?? new Set<number>();
+        set.add(group.id);
+        map.set(stock.thscode, set);
+      }
+    }
+    return map;
+  }, [home.data]);
+  const activeGroup =
+    typeof activeTab === "number"
+      ? (groups.find((g) => g.id === activeTab) ?? null)
+      : null;
+  const effectiveTab: TabKey =
+    typeof activeTab === "number" && !activeGroup && home.data
+      ? "holdings"
+      : activeTab;
+  const holdingCodes = useMemo(
+    () => new Set((home.data?.holdings ?? []).map((s) => s.thscode)),
+    [home.data],
+  );
+
+  function submitSearch(event: FormEvent) {
+    event.preventDefault();
+    const q = input.trim();
+    if (!q) {
+      setInputError("先输入股票代码或名称，比如 600519 或 贵州茅台。");
+      return;
+    }
+    setInputError("");
+    search.mutate(q);
+  }
+
+  function openStock(ref: StockRef) {
+    setSelected(ref);
+    setDetailData(null);
+    setDetailError(null);
+    setPendingDetail(null);
+    setSearchItems(null);
+    setSearchNote("");
+    setPickerFor(null);
+    setAnalysisData(null);
+    setAnalysisError(null);
+    setPendingAnalysis(null);
+    startDetail.mutate({ ref, force: false });
+    startAnalysis.mutate({ ref, force: false });
+    window.scrollTo({ top: 0 });
+  }
+
+  function submitCreateGroup(event: FormEvent) {
+    event.preventDefault();
+    const name = newGroupName.trim();
+    if (!name) {
+      setCreateGroupError("先给自选组起个名字，比如「白酒」或「科技」。");
+      return;
+    }
+    createGroup.mutate({ name, tempId: -Date.now() });
+  }
+
+  function switchTab(tab: TabKey) {
+    setActiveTab(tab);
+    setSelected(null);
+    setPickerFor(null);
+    window.scrollTo({ top: 0 });
+  }
+
+  // Detail is a full-page switch; going back keeps the tab the user came
+  // from (activeTab is untouched while a stock is open).
+  function goHome() {
+    setSelected(null);
+    setPickerFor(null);
+    window.scrollTo({ top: 0 });
+  }
+
+  function moveGroup(groupId: number, direction: -1 | 1) {
+    const ids = groups.map((g) => g.id);
+    const index = ids.indexOf(groupId);
+    const target = index + direction;
+    if (index < 0 || target < 0 || target >= ids.length) return;
+    const next = [...ids];
+    const [moved] = next.splice(index, 1);
+    if (moved === undefined) return;
+    next.splice(target, 0, moved);
+    setGroupSortError(null);
+    queryClient.setQueryData<Home>(["home"], (old) =>
+      old
+        ? {
+            ...old,
+            groups: next
+              .map((id) => old.groups.find((g) => g.id === id))
+              .filter((g): g is WatchlistGroup => Boolean(g)),
+          }
+        : old,
+    );
+    reorderGroups.mutate(next);
+  }
+
+  function moveGroupMember(groupId: number, thscode: string, direction: -1 | 1) {
+    const group = groups.find((g) => g.id === groupId);
+    if (!group) return;
+    const codes = group.stocks.map((s) => s.thscode);
+    const index = codes.indexOf(thscode);
+    const target = index + direction;
+    if (index < 0 || target < 0 || target >= codes.length) return;
+    const next = [...codes];
+    const [moved] = next.splice(index, 1);
+    if (moved === undefined) return;
+    next.splice(target, 0, moved);
+    queryClient.setQueryData<Home>(["home"], (old) =>
+      old
+        ? {
+            ...old,
+            groups: old.groups.map((g) =>
+              g.id === groupId
+                ? {
+                    ...g,
+                    stocks: next
+                      .map((code) => g.stocks.find((s) => s.thscode === code))
+                      .filter((s): s is HomeStock => Boolean(s)),
+                  }
+                : g,
+            ),
+          }
+        : old,
+    );
+    reorderGroupMembers.mutate({ groupId, thscodes: next });
+  }
+
+  return (
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
+      {selected ? (
+        <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--bg)] pt-safe">
+          <div className="mx-auto flex w-full max-w-3xl items-center justify-between gap-3 px-4 pb-3 pt-3">
+            <button
+              type="button"
+              aria-label="返回主页"
+              onClick={goHome}
+              className="shrink-0 rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--on-accent)]"
+            >
+              ← 返回主页
+            </button>
+            <span className="min-w-0 truncate text-sm text-[var(--dim)]">
+              {selected.name}{" "}
+              <span className="num">{selected.thscode}</span>
+            </span>
+          </div>
+        </header>
+      ) : (
+      <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--bg)] pt-safe">
+        <div className="mx-auto w-full max-w-3xl px-4 pb-3 pt-3">
+          <form onSubmit={submitSearch} className="flex gap-2">
+            <input
+              {...FIELDS.searchStocks.q}
+              aria-label="股票代码或名称"
+              value={input}
+              onChange={(event) => setInput(event.target.value)}
+              placeholder="输入代码或名称，如 600519 / 贵州茅台"
+              className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-base outline-none placeholder:text-[var(--dim)] focus:border-[var(--accent)]"
+            />
+            <button
+              type="submit"
+              disabled={search.isPending || pendingSearch !== null}
+              className="shrink-0 rounded-xl bg-[var(--accent)] px-5 py-3 text-base font-medium text-[var(--on-accent)] disabled:opacity-60"
+            >
+              {search.isPending || pendingSearch ? (
+                <span className="flex items-center gap-2">
+                  <Spinner label="搜索中" /> 搜索中…
+                </span>
+              ) : (
+                "搜索"
+              )}
+            </button>
+          </form>
+          {inputError && (
+            <p role="alert" className="pt-2 text-sm text-[var(--up)]">
+              {inputError}
+            </p>
+          )}
+          {searchNote && (
+            <p
+              role="status"
+              className="flex items-center gap-2 pt-2 text-sm text-[var(--dim)]"
+            >
+              {(search.isPending || pendingSearch) && (
+                <Spinner label="搜索中" />
+              )}
+              {searchNote}
+            </p>
+          )}
+          {searchItems && searchItems.length > 0 && (
+            <ul className="mt-2 max-h-[55vh] divide-y divide-[var(--border)] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+              {searchItems.map((item) => (
+                <li key={item.thscode} className="flex items-center gap-1 pr-2">
+                  <button
+                    type="button"
+                    aria-label={`查看 ${item.name} ${item.thscode}`}
+                    onClick={() => openStock(item)}
+                    className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left"
+                  >
+                    <span className="min-w-0">
+                      <span className="block truncate text-base font-medium">
+                        {item.name}
+                      </span>
+                      <span className="num block text-sm text-[var(--dim)]">
+                        {item.thscode}
+                        {item.assetType === "fund-etf" ? " · ETF" : ""}
+                        {item.listDate ? ` · 上市 ${item.listDate}` : ""}
+                      </span>
+                    </span>
+                    <span className="shrink-0 text-sm text-[var(--dim)]">
+                      {exchangeName(item.exchange)}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`选择自选组 ${item.name}`}
+                    onClick={() =>
+                      setPickerFor(
+                        pickerFor?.thscode === item.thscode ? null : item,
+                      )
+                    }
+                    className="shrink-0 rounded-full border border-[var(--border)] px-3 py-1 text-xs"
+                    style={{
+                      color: (memberGroupIds.get(item.thscode)?.size ?? 0) > 0
+                        ? "var(--gold)"
+                        : "var(--dim)",
+                    }}
+                  >
+                    {(memberGroupIds.get(item.thscode)?.size ?? 0) > 0
+                      ? "已自选"
+                      : "＋自选"}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`${holdingCodes.has(item.thscode) ? "移出持仓" : "加入持仓"} ${item.name}`}
+                    onClick={() => toggleHolding.mutate(item)}
+                    className="shrink-0 rounded-full border border-[var(--border)] px-3 py-1 text-xs"
+                    style={{
+                      color: holdingCodes.has(item.thscode)
+                        ? "var(--accent)"
+                        : "var(--dim)",
+                    }}
+                  >
+                    {pendingHoldings.has(item.thscode) ? (
+                      <Spinner label="保存中" />
+                    ) : holdingCodes.has(item.thscode) ? (
+                      "已持仓"
+                    ) : (
+                      "＋持仓"
+                    )}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <nav
+            aria-label="持仓与自选组切换"
+            className="mt-3 flex flex-wrap gap-2 pb-1"
+          >
+            <TabButton
+              label="持仓"
+              active={effectiveTab === "holdings" && !selected}
+              onClick={() => switchTab("holdings")}
+            />
+            {groups.map((group) => (
+              <TabButton
+                key={group.id}
+                label={group.name}
+                active={effectiveTab === group.id && !selected}
+                onClick={() => switchTab(group.id)}
+              />
+            ))}
+            <TabButton
+              label="最近查询"
+              active={effectiveTab === "recent" && !selected}
+              onClick={() => switchTab("recent")}
+            />
+            <button
+              type="button"
+              aria-label="新建自选组"
+              onClick={() => {
+                setShowCreateGroup(true);
+                setCreateGroupError("");
+                setSelected(null);
+              }}
+              className="shrink-0 rounded-full border border-dashed border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm text-[var(--dim)]"
+            >
+              ＋ 新建自选组
+            </button>
+            {groups.length >= 2 && (
+              <button
+                type="button"
+                aria-label="调整自选组顺序"
+                aria-expanded={showGroupSort}
+                onClick={() => {
+                  setShowGroupSort(!showGroupSort);
+                  setGroupSortError(null);
+                }}
+                className="shrink-0 rounded-full border border-dashed border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm text-[var(--dim)]"
+              >
+                分组排序
+              </button>
+            )}
+          </nav>
+        </div>
+      </header>
+      )}
+
+      <main className="mx-auto w-full max-w-3xl px-4 pb-10">
+        {opError && (
+          <p
+            role="alert"
+            className="mt-4 flex items-center justify-between gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm text-[var(--up)]"
+          >
+            {opError}
+            <button
+              type="button"
+              aria-label="关闭提示"
+              onClick={() => setOpError(null)}
+              className="shrink-0 text-[var(--dim)]"
+            >
+              ✕
+            </button>
+          </p>
+        )}
+        {showGroupSort && !selected && groups.length >= 2 && (
+          <section className="mt-5 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+            <div className="flex items-baseline justify-between gap-3">
+              <h2 className="text-base font-semibold">自选组排序</h2>
+              <button
+                type="button"
+                aria-label="完成自选组排序"
+                onClick={() => setShowGroupSort(false)}
+                className="shrink-0 rounded-full bg-[var(--accent)] px-4 py-1 text-sm font-medium text-[var(--on-accent)]"
+              >
+                完成
+              </button>
+            </div>
+            <p className="pt-1 text-sm text-[var(--dim)]">
+              点 ↑ ↓ 调整标签顺序，改完自动保存。「持仓」固定在第一个，不参与排序。
+            </p>
+            <ul className="mt-3 divide-y divide-[var(--border)] rounded-xl border border-[var(--border)]">
+              {groups.map((group, index) => (
+                <li
+                  key={group.id}
+                  className="flex items-center justify-between gap-3 px-4 py-3"
+                >
+                  <span className="min-w-0">
+                    <span className="block truncate text-base font-medium">
+                      {group.name}
+                    </span>
+                    <span className="num block text-sm text-[var(--dim)]">
+                      {group.stocks.length} 只
+                    </span>
+                  </span>
+                  <span className="flex shrink-0 gap-2">
+                    <button
+                      type="button"
+                      aria-label={`上移自选组 ${group.name}`}
+                      disabled={index === 0}
+                      onClick={() => moveGroup(group.id, -1)}
+                      className="rounded-full border border-[var(--border)] px-4 py-2 text-sm disabled:opacity-35"
+                    >
+                      ↑ 上移
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`下移自选组 ${group.name}`}
+                      disabled={index === groups.length - 1}
+                      onClick={() => moveGroup(group.id, 1)}
+                      className="rounded-full border border-[var(--border)] px-4 py-2 text-sm disabled:opacity-35"
+                    >
+                      ↓ 下移
+                    </button>
+                  </span>
+                </li>
+              ))}
+            </ul>
+            {groupSortError && (
+              <p role="alert" className="pt-2 text-sm text-[var(--up)]">
+                {groupSortError}
+              </p>
+            )}
+          </section>
+        )}
+
+        {showCreateGroup && !selected && (
+          <form
+            onSubmit={submitCreateGroup}
+            className="mt-5 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4"
+          >
+            <h2 className="text-base font-semibold">新建自选组</h2>
+            <p className="pt-1 text-sm text-[var(--dim)]">
+              起个名字，创建后上方会多一个切换标签，组里有自己的简报分析。
+            </p>
+            <div className="flex gap-2 pt-3">
+              <input
+                {...FIELDS.createGroup.name}
+                aria-label="自选组名称"
+                value={newGroupName}
+                onChange={(event) => setNewGroupName(event.target.value)}
+                placeholder="如 白酒、科技、观察名单"
+                className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-alt)] px-4 py-3 text-base outline-none placeholder:text-[var(--dim)] focus:border-[var(--accent)]"
+              />
+              <button
+                type="submit"
+                disabled={createGroup.isPending}
+                className="shrink-0 rounded-xl bg-[var(--accent)] px-5 py-3 text-base font-medium text-[var(--on-accent)] disabled:opacity-60"
+              >
+                {createGroup.isPending ? "创建中…" : "创建"}
+              </button>
+              <button
+                type="button"
+                aria-label="取消新建自选组"
+                onClick={() => setShowCreateGroup(false)}
+                className="shrink-0 rounded-xl border border-[var(--border)] px-4 py-3 text-base"
+              >
+                取消
+              </button>
+            </div>
+            {createGroupError && (
+              <p role="alert" className="pt-2 text-sm text-[var(--up)]">
+                {createGroupError}
+              </p>
+            )}
+          </form>
+        )}
+
+        {pickerFor && !selected && (
+          <GroupPicker
+            stock={pickerFor}
+            groups={groups}
+            memberIds={memberGroupIds.get(pickerFor.thscode) ?? new Set()}
+            error={createGroupError}
+            creating={createGroupAndAdd.isPending}
+            pendingToggles={pendingToggles}
+            onToggle={(groupId) =>
+              toggleGroupMember.mutate({ groupId, ref: pickerFor })
+            }
+            onCreateAndAdd={(name) =>
+              createGroupAndAdd.mutate({ name, ref: pickerFor, tempId: -Date.now() })
+            }
+            onClose={() => setPickerFor(null)}
+          />
+        )}
+
+        {selected ? (
+          <DetailView
+            refStock={selected}
+            detail={detailData ?? undefined}
+            isLoading={detailLoading}
+            error={detailError ? new Error(detailError) : null}
+            notice={
+              pendingDetail
+                ? detailData
+                  ? "正在向同花顺重新取数，下方先显示上次的数据…"
+                  : undefined
+                : detailError && detailData
+                  ? `刷新失败：${detailError}，下方是上次的数据。`
+                  : undefined
+            }
+            groups={groups}
+            memberIds={memberGroupIds.get(selected.thscode) ?? new Set()}
+            pickerError={createGroupError}
+            creatingGroup={createGroupAndAdd.isPending}
+            pendingToggles={pendingToggles}
+            holdingPending={pendingHoldings.has(selected.thscode)}
+            onToggleGroup={(groupId) =>
+              toggleGroupMember.mutate({ groupId, ref: selected })
+            }
+            onCreateGroupAndAdd={(name) =>
+              createGroupAndAdd.mutate({ name, ref: selected, tempId: -Date.now() })
+            }
+            isHolding={holdingCodes.has(selected.thscode)}
+            onToggleHolding={() => toggleHolding.mutate(selected)}
+            analysis={analysisData}
+            analysisLoading={analysisLoading}
+            analysisError={analysisError}
+            onRefreshAnalysis={() =>
+              startAnalysis.mutate({ ref: selected, force: true })
+            }
+            onRefresh={() => startDetail.mutate({ ref: selected, force: true })}
+          />
+        ) : effectiveTab === "holdings" ? (
+          <>
+            <section className="pt-5">
+              <p className="text-base leading-relaxed text-[var(--dim)]">
+                优先盯你的持仓：点开任意一只看 Muse 分析，盘前简报每天更新。也可以搜代码或名称查行情、估值和财报。
+              </p>
+            </section>
+            <HoldingsSection
+              holdings={home.data?.holdings ?? []}
+              refreshing={refreshPrices.isPending || pendingPriceJob !== null}
+              onRefresh={() => refreshPrices.mutate(true)}
+              onOpen={openStock}
+              onRemove={(stock) => toggleHolding.mutate(toRef(stock))}
+            />
+            <BriefingSection
+              title="盘前简报"
+              briefing={home.data?.latestBriefing ?? null}
+              generating={generateBriefing.isPending || pendingBriefingJob !== null}
+              error={briefingError}
+              onGenerate={() => generateBriefing.mutate()}
+              emptyText="还没有简报。交易日盘前会定时推送一期到聊天并同步到这里：市场研判、重要资讯、持仓动向三段，没变化的持仓不点名。也可以点「生成一期」现在就生成。"
+            />
+          </>
+        ) : effectiveTab === "recent" ? (
+          <StockList
+            title="最近查询"
+            emptyText="查过的股票会出现在这里，点一下直接打开。"
+            stocks={home.data?.recent ?? []}
+            showPrice={false}
+            onOpen={openStock}
+            onPickGroup={(stock) => setPickerFor(toRef(stock))}
+            extra={
+              (home.data?.recent.length ?? 0) > 0 ? (
+                <button
+                  type="button"
+                  aria-label="清空最近查询"
+                  disabled={clearRecent.isPending}
+                  onClick={() => clearRecent.mutate()}
+                  className="text-sm text-[var(--dim)] underline underline-offset-4 disabled:opacity-60"
+                >
+                  清空
+                </button>
+              ) : undefined
+            }
+          />
+        ) : activeGroup ? (
+          <GroupPanel
+            key={activeGroup.id}
+            group={activeGroup}
+            refreshing={refreshPrices.isPending || pendingPriceJob !== null}
+            onRefresh={() => refreshPrices.mutate(true)}
+            onOpen={openStock}
+            onRemoveMember={(stock) =>
+              toggleGroupMember.mutate({
+                groupId: activeGroup.id,
+                ref: toRef(stock),
+              })
+            }
+            onRename={(name) =>
+              renameGroup.mutate({ groupId: activeGroup.id, name })
+            }
+            renaming={renameGroup.isPending}
+            onDelete={() => deleteGroup.mutate(activeGroup.id)}
+            deleting={deleteGroup.isPending}
+            actionError={
+              groupActionError?.groupId === activeGroup.id
+                ? groupActionError.message
+                : null
+            }
+            briefingGenerating={
+              (generateGroupBriefing.isPending &&
+                generateGroupBriefing.variables === activeGroup.id) ||
+              pendingGroupBriefing?.groupId === activeGroup.id
+            }
+            briefingError={
+              groupBriefingError?.groupId === activeGroup.id
+                ? groupBriefingError.message
+                : null
+            }
+            onGenerateBriefing={() =>
+              generateGroupBriefing.mutate(activeGroup.id)
+            }
+            onMoveMember={(stock, direction) =>
+              moveGroupMember(activeGroup.id, stock.thscode, direction)
+            }
+          />
+        ) : (
+          <p className="pt-6 text-sm text-[var(--dim)]">正在加载自选组…</p>
+        )}
+
+        {home.isLoading && (
+          <div className="pt-6" role="status" aria-label="正在加载持仓与自选">
+            <p className="flex items-center gap-2 text-sm text-[var(--dim)]">
+              <Spinner label="加载中" /> 正在加载持仓与自选…
+            </p>
+            <div className="mt-3 animate-pulse space-y-3 motion-reduce:animate-none">
+              {[0, 1, 2].map((i) => (
+                <div
+                  key={i}
+                  className="h-16 rounded-2xl border border-[var(--border)] bg-[var(--surface)]"
+                />
+              ))}
+            </div>
+          </div>
+        )}
+        {home.error && (
+          <p role="alert" className="pt-6 text-sm text-[var(--up)]">
+            持仓与自选加载失败：{home.error.message}
+          </p>
+        )}
+
+        <footer className="pt-10 text-xs leading-relaxed text-[var(--dim)]">
+          数据由同花顺金融数据 API 提供，行情可能有延迟。页面内容仅供参考，不构成投资建议。
+        </footer>
+      </main>
+    </div>
+  );
+}
+
+function toRef(stock: HomeStock): StockRef {
+  return {
+    thscode: stock.thscode,
+    ticker: stock.ticker,
+    name: stock.name,
+    exchange: stock.exchange,
+    assetType: stock.assetType,
+  };
+}
+
+function TabButton(props: {
+  label: string;
+  active: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={`切换到${props.label}`}
+      aria-pressed={props.active}
+      onClick={props.onClick}
+      className="shrink-0 rounded-full px-4 py-2 text-sm font-medium"
+      style={
+        props.active
+          ? { background: "var(--accent)", color: "var(--on-accent)" }
+          : {
+              background: "var(--surface)",
+              color: "var(--dim)",
+              border: "1px solid var(--border)",
+            }
+      }
+    >
+      {props.label}
+    </button>
+  );
+}
+
+// Pick which watchlist groups a stock belongs to; can also create a group
+// on the spot and add the stock to it.
+function GroupPicker(props: {
+  stock: StockRef;
+  groups: WatchlistGroup[];
+  memberIds: Set<number>;
+  error: string;
+  creating: boolean;
+  pendingToggles: Set<string>;
+  onToggle: (groupId: number) => void;
+  onCreateAndAdd: (name: string) => void;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState("");
+  const [localError, setLocalError] = useState("");
+  return (
+    <section className="mt-5 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex items-baseline justify-between gap-3">
+        <h2 className="text-base font-semibold">
+          {props.stock.name} 加入自选组
+        </h2>
+        <button
+          type="button"
+          aria-label="关闭自选组选择"
+          onClick={props.onClose}
+          className="shrink-0 text-sm text-[var(--dim)] underline underline-offset-4"
+        >
+          关闭
+        </button>
+      </div>
+      {props.groups.length === 0 ? (
+        <p className="pt-2 text-sm text-[var(--dim)]">
+          还没有自选组，在下方新建一个并把 {props.stock.name} 加进去。
+        </p>
+      ) : (
+        <div className="flex flex-wrap gap-2 pt-3">
+          {props.groups.map((group) => {
+            const inGroup = props.memberIds.has(group.id);
+            return (
+              <button
+                key={group.id}
+                type="button"
+                aria-label={`${inGroup ? "把" : "把"} ${props.stock.name} ${inGroup ? "移出" : "加入"}自选组 ${group.name}`}
+                aria-pressed={inGroup}
+                onClick={() => props.onToggle(group.id)}
+                className="rounded-full px-4 py-2 text-sm font-medium"
+                style={
+                  inGroup
+                    ? { background: "var(--accent)", color: "var(--on-accent)" }
+                    : {
+                        background: "var(--surface-alt)",
+                        color: "var(--text)",
+                        border: "1px solid var(--border)",
+                      }
+                }
+              >
+                {props.pendingToggles.has(
+                  `${group.id}:${props.stock.thscode}`,
+                ) ? (
+                  <span className="flex items-center gap-1.5">
+                    <Spinner label="保存中" />
+                    {group.name}
+                  </span>
+                ) : (
+                  <>
+                    {inGroup ? "✓ " : "＋ "}
+                    {group.name}
+                  </>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      <form
+        className="flex gap-2 pt-4"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const trimmed = name.trim();
+          if (!trimmed) {
+            setLocalError("先给新自选组起个名字。");
+            return;
+          }
+          setLocalError("");
+          props.onCreateAndAdd(trimmed);
+          setName("");
+        }}
+      >
+        <input
+          {...FIELDS.createGroup.name}
+          aria-label="新自选组名称"
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+          placeholder="新建自选组并加入，如 白酒"
+          className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface-alt)] px-4 py-2 text-base outline-none placeholder:text-[var(--dim)] focus:border-[var(--accent)]"
+        />
+        <button
+          type="submit"
+          disabled={props.creating}
+          className="shrink-0 rounded-xl border border-[var(--border)] px-4 py-2 text-sm disabled:opacity-60"
+        >
+          {props.creating ? (
+            <span className="flex items-center gap-2">
+              <Spinner label="创建中" /> 创建中…
+            </span>
+          ) : (
+            "新建并加入"
+          )}
+        </button>
+      </form>
+      {(localError || props.error) && (
+        <p role="alert" className="pt-2 text-sm text-[var(--up)]">
+          {localError || props.error}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function GroupPanel(props: {
+  group: WatchlistGroup;
+  refreshing: boolean;
+  onRefresh: () => void;
+  onOpen: (ref: StockRef) => void;
+  onRemoveMember: (stock: HomeStock) => void;
+  onRename: (name: string) => void;
+  renaming: boolean;
+  onDelete: () => void;
+  deleting: boolean;
+  actionError: string | null;
+  briefingGenerating: boolean;
+  briefingError: string | null;
+  onGenerateBriefing: () => void;
+  onMoveMember: (stock: HomeStock, direction: -1 | 1) => void;
+}) {
+  const { group } = props;
+  const [sorting, setSorting] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [name, setName] = useState(group.name);
+  const [nameError, setNameError] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const updatedAt = group.stocks
+    .map((s) => s.favUpdatedAt)
+    .filter((t): t is string => t !== null)
+    .sort()
+    .at(-1);
+  return (
+    <>
+      <section className="pt-6">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-2">
+          <h2 className="text-lg font-semibold">
+            {group.name}
+            <span className="num pl-2 text-sm font-normal text-[var(--dim)]">
+              {group.stocks.length} 只
+            </span>
+          </h2>
+          <div className="flex items-center gap-3">
+            {group.stocks.length > 0 && (
+              <button
+                type="button"
+                aria-label={`刷新自选组 ${group.name} 行情`}
+                disabled={props.refreshing}
+                onClick={props.onRefresh}
+                className="text-sm text-[var(--dim)] underline underline-offset-4 disabled:opacity-60"
+              >
+                {props.refreshing ? (
+                  <span className="flex items-center gap-1.5">
+                    <Spinner label="刷新行情中" /> 刷新中…
+                  </span>
+                ) : (
+                  "刷新行情"
+                )}
+              </button>
+            )}
+            {group.stocks.length >= 2 && (
+              <button
+                type="button"
+                aria-label={
+                  sorting
+                    ? `完成自选组 ${group.name} 股票排序`
+                    : `调整自选组 ${group.name} 股票顺序`
+                }
+                aria-pressed={sorting}
+                onClick={() => setSorting(!sorting)}
+                className="text-sm underline underline-offset-4"
+                style={{ color: sorting ? "var(--accent)" : "var(--dim)" }}
+              >
+                {sorting ? "完成排序" : "排序"}
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label={`重命名自选组 ${group.name}`}
+              onClick={() => {
+                setName(group.name);
+                setNameError("");
+                setRenaming(!renaming);
+              }}
+              className="text-sm text-[var(--dim)] underline underline-offset-4"
+            >
+              重命名
+            </button>
+            <button
+              type="button"
+              aria-label={`删除自选组 ${group.name}`}
+              onClick={() => setConfirmDelete(!confirmDelete)}
+              className="text-sm text-[var(--dim)] underline underline-offset-4"
+            >
+              删除组
+            </button>
+          </div>
+        </div>
+
+        {renaming && (
+          <form
+            className="flex gap-2 pt-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const trimmed = name.trim();
+              if (!trimmed) {
+                setNameError("组名不能为空。");
+                return;
+              }
+              setNameError("");
+              props.onRename(trimmed);
+              setRenaming(false);
+            }}
+          >
+            <input
+              {...FIELDS.renameGroup.name}
+              aria-label="新的自选组名称"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-base outline-none focus:border-[var(--accent)]"
+            />
+            <button
+              type="submit"
+              disabled={props.renaming}
+              className="shrink-0 rounded-xl bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--on-accent)] disabled:opacity-60"
+            >
+              保存
+            </button>
+            <button
+              type="button"
+              aria-label="取消重命名"
+              onClick={() => setRenaming(false)}
+              className="shrink-0 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm"
+            >
+              取消
+            </button>
+          </form>
+        )}
+        {nameError && (
+          <p role="alert" className="pt-2 text-sm text-[var(--up)]">
+            {nameError}
+          </p>
+        )}
+
+        {confirmDelete && (
+          <div className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+            <p className="text-sm leading-relaxed">
+              删除自选组「{group.name}」？组里的 {group.stocks.length}{" "}
+              只股票会移出本组，该组的简报也会一并删除；股票本身和其他组不受影响。
+            </p>
+            <div className="flex gap-2 pt-3">
+              <button
+                type="button"
+                aria-label={`确认删除自选组 ${group.name}`}
+                disabled={props.deleting}
+                onClick={props.onDelete}
+                className="rounded-xl bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--on-accent)] disabled:opacity-60"
+              >
+                {props.deleting ? "删除中…" : "确认删除"}
+              </button>
+              <button
+                type="button"
+                aria-label="取消删除自选组"
+                onClick={() => setConfirmDelete(false)}
+                className="rounded-xl border border-[var(--border)] px-4 py-2 text-sm"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        )}
+        {props.actionError && (
+          <p role="alert" className="pt-2 text-sm text-[var(--up)]">
+            {props.actionError}
+          </p>
+        )}
+
+        {group.stocks.length === 0 ? (
+          <p className="pt-3 text-sm leading-relaxed text-[var(--dim)]">
+            「{group.name}」里还没有股票。在上方搜索股票或 ETF，点「＋自选」选这个组加入；也可以在个股详情页加入。
+          </p>
+        ) : (
+          <ul className="mt-3 divide-y divide-[var(--border)] rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+            {group.stocks.map((stock, index) => (
+              <li key={stock.thscode} className="flex items-center gap-1 pr-2">
+                <button
+                  type="button"
+                  aria-label={`查看 ${stock.name} ${stock.thscode} 的分析`}
+                  onClick={() => {
+                    if (!sorting) props.onOpen(toRef(stock));
+                  }}
+                  className="flex min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
+                >
+                  <span className="min-w-0">
+                    <span className="block truncate text-base font-medium">
+                      {stock.name}
+                    </span>
+                    <span className="num block text-sm text-[var(--dim)]">
+                      {stock.thscode}
+                      {stock.assetType === "fund-etf" ? " · ETF" : ""}
+                    </span>
+                  </span>
+                  <span className="shrink-0 text-right">
+                    <span className="num block text-base font-semibold">
+                      {fmtPrice(stock.favLastPrice)}
+                    </span>
+                    <span
+                      className="num block text-xs opacity-70"
+                      style={{ color: changeColor(stock.favChangePct) }}
+                    >
+                      {fmtPct(stock.favChangePct)}
+                    </span>
+                  </span>
+                </button>
+                {sorting ? (
+                  <span className="flex shrink-0 gap-1">
+                    <button
+                      type="button"
+                      aria-label={`在自选组 ${group.name} 中上移 ${stock.name}`}
+                      disabled={index === 0}
+                      onClick={() => props.onMoveMember(stock, -1)}
+                      className="rounded-full border border-[var(--border)] px-3 py-2 text-sm disabled:opacity-35"
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`在自选组 ${group.name} 中下移 ${stock.name}`}
+                      disabled={index === group.stocks.length - 1}
+                      onClick={() => props.onMoveMember(stock, 1)}
+                      className="rounded-full border border-[var(--border)] px-3 py-2 text-sm disabled:opacity-35"
+                    >
+                      ↓
+                    </button>
+                  </span>
+                ) : confirmRemove === stock.thscode ? (
+                  <button
+                    type="button"
+                    aria-label={`确认把 ${stock.name} 移出自选组 ${group.name}`}
+                    onClick={() => {
+                      setConfirmRemove(null);
+                      props.onRemoveMember(stock);
+                    }}
+                    className="shrink-0 rounded-full bg-[var(--accent)] px-3 py-1 text-xs text-[var(--on-accent)]"
+                  >
+                    确认移出
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    aria-label={`把 ${stock.name} 移出自选组 ${group.name}`}
+                    onClick={() => setConfirmRemove(stock.thscode)}
+                    className="shrink-0 px-2 py-2 text-base leading-none text-[var(--dim)]"
+                  >
+                    ✕
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="pt-2 text-xs text-[var(--dim)]">
+          数据由同花顺金融数据 API 提供
+          {updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}
+          。
+          {sorting
+            ? "点 ↑ ↓ 调整顺序，改完自动保存，排好点「完成排序」。"
+            : "点任意一只看大新闻、估值合理性和风险分析。"}
+        </p>
+      </section>
+
+      <BriefingSection
+        title={`「${group.name}」简报分析`}
+        briefing={
+          group.latestBriefing
+            ? { ...group.latestBriefing, source: "manual" }
+            : null
+        }
+        generating={props.briefingGenerating}
+        error={props.briefingError}
+        onGenerate={props.onGenerateBriefing}
+        generateLabel={`生成「${group.name}」简报`}
+        emptyText={
+          group.stocks.length === 0
+            ? "组里有股票后，点「生成一期」就能生成针对本组的简报：市场研判、重要资讯、组内动向三段，没变化的股票不点名。"
+            : "还没有本组简报。点「生成一期」，按市场研判、重要资讯、组内动向三段梳理隔夜外围和本组股票的重要变化，没变化的不点名。"
+        }
+      />
+    </>
+  );
+}
+
+function HoldingsSection(props: {
+  holdings: HomeStock[];
+  refreshing: boolean;
+  onRefresh: () => void;
+  onOpen: (ref: StockRef) => void;
+  onRemove: (stock: HomeStock) => void;
+}) {
+  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const updatedAt = props.holdings
+    .map((h) => h.favUpdatedAt)
+    .filter((t): t is string => t !== null)
+    .sort()
+    .at(-1);
+  return (
+    <section className="pt-8">
+      <div className="flex items-baseline justify-between gap-3">
+        <h2 className="text-lg font-semibold">
+          我的持仓
+          {props.holdings.length > 0 && (
+            <span className="num pl-2 text-sm font-normal text-[var(--dim)]">
+              {props.holdings.length} 只
+            </span>
+          )}
+        </h2>
+        {props.holdings.length > 0 && (
+          <button
+            type="button"
+            aria-label="刷新持仓行情"
+            disabled={props.refreshing}
+            onClick={props.onRefresh}
+            className="text-sm text-[var(--dim)] underline underline-offset-4 disabled:opacity-60"
+          >
+            {props.refreshing ? (
+                  <span className="flex items-center gap-1.5">
+                    <Spinner label="刷新行情中" /> 刷新中…
+                  </span>
+                ) : (
+                  "刷新行情"
+                )}
+          </button>
+        )}
+      </div>
+      {props.holdings.length === 0 ? (
+        <p className="pt-3 text-sm leading-relaxed text-[var(--dim)]">
+          还没有持仓。在上方搜索股票或 ETF，点「＋持仓」加入，盘前简报和分析会优先关注它们。
+        </p>
+      ) : (
+        <ul className="mt-3 divide-y divide-[var(--border)] rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+          {props.holdings.map((stock) => (
+            <li key={stock.thscode} className="flex items-center gap-1 pr-2">
+              <button
+                type="button"
+                aria-label={`查看持仓 ${stock.name} ${stock.thscode} 的分析`}
+                onClick={() => props.onOpen(toRef(stock))}
+                className="flex min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
+              >
+                <span className="min-w-0">
+                  <span className="block truncate text-base font-medium">
+                    {stock.name}
+                  </span>
+                  <span className="num block text-sm text-[var(--dim)]">
+                    {stock.thscode}
+                    {stock.assetType === "fund-etf" ? " · ETF" : ""}
+                  </span>
+                </span>
+                <span className="shrink-0 text-right">
+                  <span className="num block text-base font-semibold">
+                    {fmtPrice(stock.favLastPrice)}
+                  </span>
+                  <span
+                    className="num block text-xs opacity-70"
+                    style={{ color: changeColor(stock.favChangePct) }}
+                  >
+                    {fmtPct(stock.favChangePct)}
+                  </span>
+                </span>
+              </button>
+              {confirmRemove === stock.thscode ? (
+                <button
+                  type="button"
+                  aria-label={`确认移出持仓 ${stock.name}`}
+                  onClick={() => {
+                    setConfirmRemove(null);
+                    props.onRemove(stock);
+                  }}
+                  className="shrink-0 rounded-full bg-[var(--accent)] px-3 py-1 text-xs text-[var(--on-accent)]"
+                >
+                  确认移出
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  aria-label={`移出持仓 ${stock.name}`}
+                  onClick={() => setConfirmRemove(stock.thscode)}
+                  className="shrink-0 px-2 py-2 text-base leading-none text-[var(--dim)]"
+                >
+                  ✕
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="pt-2 text-xs text-[var(--dim)]">
+        数据由同花顺金融数据 API 提供
+        {updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}
+        。点任意一只看大新闻、估值合理性和风险分析；搜索可添加新持仓。
+      </p>
+    </section>
+  );
+}
+
+function BriefingSection(props: {
+  title: string;
+  briefing: Briefing | null;
+  generating: boolean;
+  error: string | null;
+  onGenerate: () => void;
+  emptyText: string;
+  generateLabel?: string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const briefing = props.briefing;
+  return (
+    <section className="pt-8">
+      <div className="flex items-baseline justify-between gap-3">
+        <h2 className="text-lg font-semibold">{props.title}</h2>
+        <button
+          type="button"
+          aria-label={props.generateLabel ?? "生成一期盘前简报"}
+          disabled={props.generating}
+          onClick={props.onGenerate}
+          className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-1 text-sm disabled:opacity-60"
+        >
+          {props.generating ? (
+            <span className="flex items-center gap-2">
+              <Spinner label="简报生成中" /> 生成中…
+            </span>
+          ) : (
+            "生成一期"
+          )}
+        </button>
+      </div>
+      <div className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+        {props.generating && (
+          <p
+            role="status"
+            className="flex items-center gap-2 pb-2 text-sm text-[var(--dim)]"
+          >
+            <Spinner label="简报生成中" />
+            正在取隔夜外围快讯、重要资讯和个股公告生成简报，通常需要一两分钟…
+          </p>
+        )}
+        {props.error && (
+          <p role="alert" className="pb-2 text-sm text-[var(--up)]">
+            {props.error}
+          </p>
+        )}
+        {briefing ? (
+          <>
+            <h3 className="text-base font-semibold">{briefing.title}</h3>
+            <p className="pt-1 text-xs text-[var(--dim)]">
+              生成于 {fmtDateTime(briefing.generatedAt)}
+              {briefing.source === "scheduled" ? " · 定时推送" : " · 手动生成"}
+            </p>
+            <p className="pt-3 text-base leading-relaxed">{briefing.summary}</p>
+            {expanded && <BriefingBody body={briefing.body} />}
+            <button
+              type="button"
+              aria-label={expanded ? "收起简报全文" : "展开简报全文"}
+              onClick={() => setExpanded(!expanded)}
+              className="pt-3 text-sm text-[var(--dim)] underline underline-offset-4"
+            >
+              {expanded ? "收起全文" : "展开全文"}
+            </button>
+          </>
+        ) : (
+          !props.generating && (
+            <p className="text-sm leading-relaxed text-[var(--dim)]">
+              {props.emptyText}
+            </p>
+          )
+        )}
+      </div>
+    </section>
+  );
+}
+
+// Briefing body: three sections （市场研判 / 重要资讯 / 持仓动向）; render
+// section heading lines bold, keep the rest as readable paragraphs.
+function BriefingBody({ body }: { body: string }) {
+  const lines = body.split("\n");
+  return (
+    <div className="pt-3 text-base leading-relaxed">
+      {lines.map((line, index) => {
+        const trimmed = line.trim();
+        if (!trimmed) return null;
+        const isHeading =
+          /^【[^】]+】/.test(trimmed) || /^[一二三四五]、/.test(trimmed);
+        return isHeading ? (
+          <h4
+            key={index}
+            className="pt-4 text-base font-semibold first:pt-0"
+          >
+            {trimmed.replace(/[【】]/g, "")}
+          </h4>
+        ) : (
+          <p key={index} className="pt-2">
+            {trimmed}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
+function StockList(props: {
+  title: string;
+  emptyText: string;
+  stocks: HomeStock[];
+  showPrice: boolean;
+  onOpen: (ref: StockRef) => void;
+  onPickGroup: (stock: HomeStock) => void;
+  extra?: ReactNode;
+}) {
+  return (
+    <section className="pt-8">
+      <div className="flex items-baseline justify-between gap-3">
+        <h2 className="text-lg font-semibold">{props.title}</h2>
+        {props.extra}
+      </div>
+      {props.stocks.length === 0 ? (
+        <p className="pt-3 text-sm leading-relaxed text-[var(--dim)]">
+          {props.emptyText}
+        </p>
+      ) : (
+        <ul className="mt-3 divide-y divide-[var(--border)] rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+          {props.stocks.map((stock) => {
+            const inWatchlist = stock.groupIds.length > 0;
+            return (
+              <li key={stock.thscode} className="flex items-center gap-1 pr-2">
+                <button
+                  type="button"
+                  aria-label={`查看 ${stock.name} ${stock.thscode}`}
+                  onClick={() => props.onOpen(toRef(stock))}
+                  className="flex min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
+                >
+                  <span className="min-w-0">
+                    <span className="block truncate text-base font-medium">
+                      {stock.name}
+                    </span>
+                    <span className="num block text-sm text-[var(--dim)]">
+                      {stock.thscode}
+                      {props.showPrice && stock.favUpdatedAt
+                        ? ` · ${fmtTime(stock.favUpdatedAt)}`
+                        : ""}
+                    </span>
+                  </span>
+                  {props.showPrice && (
+                    <span className="shrink-0 text-right">
+                      <span className="num block text-base font-semibold">
+                        {fmtPrice(stock.favLastPrice)}
+                      </span>
+                      <span
+                        className="num block text-sm"
+                        style={{ color: changeColor(stock.favChangePct) }}
+                      >
+                        {fmtPct(stock.favChangePct)}
+                      </span>
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  aria-label={`选择自选组 ${stock.name}`}
+                  onClick={() => props.onPickGroup(stock)}
+                  className="shrink-0 rounded-full border border-[var(--border)] px-3 py-1 text-xs"
+                  style={{
+                    color: inWatchlist ? "var(--gold)" : "var(--dim)",
+                  }}
+                >
+                  {inWatchlist ? "已自选" : "＋自选"}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function DetailView(props: {
+  refStock: StockRef;
+  detail: Detail | undefined;
+  isLoading: boolean;
+  error: Error | null;
+  notice?: string;
+  groups: WatchlistGroup[];
+  memberIds: Set<number>;
+  pickerError: string;
+  creatingGroup: boolean;
+  pendingToggles: Set<string>;
+  holdingPending: boolean;
+  onToggleGroup: (groupId: number) => void;
+  onCreateGroupAndAdd: (name: string) => void;
+  isHolding: boolean;
+  onToggleHolding: () => void;
+  analysis: Analysis | null;
+  analysisLoading: boolean;
+  analysisError: string | null;
+  onRefreshAnalysis: () => void;
+  onRefresh: () => void;
+}) {
+  const { refStock, detail } = props;
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const snap = detail?.snapshot.item ?? null;
+  return (
+    <section className="pt-5">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="truncate text-2xl font-semibold">{refStock.name}</h1>
+          <p className="num pt-1 text-sm text-[var(--dim)]">
+            {refStock.thscode} · {exchangeName(refStock.exchange)}
+            {refStock.assetType === "fund-etf" ? " · ETF" : ""}
+            {props.isHolding ? " · 持仓" : ""}
+            {props.memberIds.size > 0
+              ? ` · 自选：${props.groups
+                  .filter((g) => props.memberIds.has(g.id))
+                  .map((g) => g.name)
+                  .join("、")}`
+              : ""}
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            aria-label={`${props.isHolding ? "移出持仓" : "加入持仓"} ${refStock.name}`}
+            onClick={props.onToggleHolding}
+            className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm"
+            style={{ color: props.isHolding ? "var(--accent)" : undefined }}
+          >
+            {props.holdingPending ? (
+              <Spinner label="保存中" />
+            ) : props.isHolding ? (
+              "已持仓"
+            ) : (
+              "＋持仓"
+            )}
+          </button>
+          <button
+            type="button"
+            aria-label={`选择自选组 ${refStock.name}`}
+            aria-expanded={pickerOpen}
+            onClick={() => setPickerOpen(!pickerOpen)}
+            className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm"
+            style={{
+              color: props.memberIds.size > 0 ? "var(--gold)" : undefined,
+            }}
+          >
+            {props.memberIds.size > 0 ? "已自选" : "＋自选"}
+          </button>
+          <button
+            type="button"
+            aria-label="刷新数据"
+            disabled={props.isLoading}
+            onClick={props.onRefresh}
+            className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm disabled:opacity-60"
+          >
+            {props.isLoading ? (
+              <span className="flex items-center gap-2">
+                <Spinner label="取数中" /> 取数中…
+              </span>
+            ) : (
+              "刷新"
+            )}
+          </button>
+        </div>
+      </div>
+
+      {pickerOpen && (
+        <GroupPicker
+          stock={refStock}
+          groups={props.groups}
+          memberIds={props.memberIds}
+          error={props.pickerError}
+          creating={props.creatingGroup}
+          pendingToggles={props.pendingToggles}
+          onToggle={props.onToggleGroup}
+          onCreateAndAdd={props.onCreateGroupAndAdd}
+          onClose={() => setPickerOpen(false)}
+        />
+      )}
+
+      {props.notice && (
+        <p
+          role="status"
+          className="flex items-center gap-2 pt-3 text-sm text-[var(--dim)]"
+        >
+          {props.isLoading && <Spinner label="取数中" />}
+          {props.notice}
+        </p>
+      )}
+      {props.isLoading && !detail && (
+        <div className="pt-8" role="status" aria-label="正在向同花顺取数">
+          <p className="flex items-center justify-center gap-2 text-center text-base text-[var(--dim)]">
+            <Spinner label="取数中" />
+            正在向同花顺取数：行情、走势、估值、财报，通常需要一两分钟…
+          </p>
+          <div className="mt-6 animate-pulse space-y-4 motion-reduce:animate-none">
+            <div className="h-36 rounded-2xl border border-[var(--border)] bg-[var(--surface)]" />
+            <div className="h-28 rounded-2xl border border-[var(--border)] bg-[var(--surface)]" />
+            <div className="h-44 rounded-2xl border border-[var(--border)] bg-[var(--surface)]" />
+          </div>
+        </div>
+      )}
+      {!detail && (
+        <AnalysisSection
+          analysis={props.analysis}
+          loading={props.analysisLoading}
+          error={props.analysisError}
+          onRefresh={props.onRefreshAnalysis}
+        />
+      )}
+      {props.error && !detail && (
+        <div className="mt-6 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+          <p role="alert" className="text-base text-[var(--up)]">
+            取数失败：{props.error.message}
+          </p>
+          <button
+            type="button"
+            aria-label="重试取数"
+            onClick={props.onRefresh}
+            className="mt-3 rounded-xl bg-[var(--accent)] px-5 py-2 text-sm font-medium text-[var(--on-accent)]"
+          >
+            重试
+          </button>
+        </div>
+      )}
+
+      {detail && (
+        <>
+          <p className="pt-2 text-xs text-[var(--dim)]">
+            {detail.fromCache ? "缓存数据" : "最新取数"} · 取数时间{" "}
+            {fmtDateTime(detail.fetchedAt)}
+            {detail.fromCache ? "，点「刷新」重新取数" : ""}
+          </p>
+
+          {/* 行情快照 */}
+          <div className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+            {detail.snapshot.error ? (
+              <SectionError title="行情" error={detail.snapshot.error} />
+            ) : snap ? (
+              <>
+                <div className="flex flex-wrap items-end gap-x-4 gap-y-1">
+                  <span
+                    className="num text-5xl font-bold leading-none"
+                    style={{ color: changeColor(snap.priceChangeRatioPct) }}
+                  >
+                    {fmtPrice(snap.lastPrice)}
+                  </span>
+                  <span
+                    className="num pb-1 text-lg font-medium"
+                    style={{ color: changeColor(snap.priceChangeRatioPct) }}
+                  >
+                    {fmtSigned(snap.priceChange)} {fmtPct(snap.priceChangeRatioPct)}
+                  </span>
+                </div>
+                <dl className="grid grid-cols-3 gap-x-3 gap-y-4 pt-5 sm:grid-cols-4">
+                  <Metric label="今开" value={fmtPrice(snap.openPrice)} />
+                  <Metric label="最高" value={fmtPrice(snap.highPrice)} />
+                  <Metric label="最低" value={fmtPrice(snap.lowPrice)} />
+                  <Metric label="昨收" value={fmtPrice(snap.prevPrice)} />
+                  <Metric label="成交量" value={fmtVolume(snap.volume)} />
+                  <Metric label="成交额" value={fmtTurnover(snap.turnover)} />
+                </dl>
+              </>
+            ) : (
+              <SectionError title="行情" error="接口未返回行情数据" />
+            )}
+            <SourceLine
+              extra={
+                detail.snapshot.timestamp
+                  ? `数据时间 ${fmtDateTime(new Date(detail.snapshot.timestamp).toISOString())}`
+                  : undefined
+              }
+            />
+          </div>
+
+          <AnalysisSection
+            analysis={props.analysis}
+            loading={props.analysisLoading}
+            error={props.analysisError}
+            onRefresh={props.onRefreshAnalysis}
+          />
+
+          {/* 近一年走势 */}
+          <Section title="近一年走势" subtitle="日 K · 前复权收盘价">
+            {detail.history.error ? (
+              <SectionError title="走势" error={detail.history.error} />
+            ) : detail.history.bars.length > 1 ? (
+              <PriceChart bars={detail.history.bars} />
+            ) : (
+              <SectionError title="走势" error="接口未返回足够的历史行情" />
+            )}
+            <SourceLine
+              extra={
+                detail.history.timestamp
+                  ? `最新 K 线 ${fmtDate(new Date(detail.history.timestamp).toISOString())}`
+                  : undefined
+              }
+            />
+          </Section>
+
+          {/* 估值 */}
+          <Section title="估值" subtitle="最新估值快照">
+            {refStock.assetType !== "fund-etf" && (
+              <ValuationTierBanner
+                detail={detail}
+                analysis={props.analysis}
+                analysisLoading={props.analysisLoading}
+              />
+            )}
+            {refStock.assetType !== "fund-etf" && (
+              <FairValueBlock
+                analysis={props.analysis}
+                analysisLoading={props.analysisLoading}
+              />
+            )}
+            {refStock.assetType === "fund-etf" ? (
+              <p className="text-sm leading-relaxed text-[var(--dim)]">
+                ETF 不适用个股估值（PE/PB）。看它贵不贵主要看跟踪指数的估值和场内溢价率，Muse 分析里有定性说明。
+              </p>
+            ) : detail.valuation.error ? (
+              <SectionError title="估值" error={detail.valuation.error} />
+            ) : detail.valuation.item ? (
+              <>
+                <dl className="grid grid-cols-2 gap-x-3 gap-y-4 sm:grid-cols-3">
+                  <Metric label="市盈率 PE (TTM)" value={fmtRatio(detail.valuation.item.peTtm)} big />
+                  <Metric label="市盈率 PE (MRQ)" value={fmtRatio(detail.valuation.item.peMrq)} big />
+                  <Metric label="市净率 PB (MRQ)" value={fmtRatio(detail.valuation.item.pbMrq)} big />
+                  <Metric label="市销率 PS (TTM)" value={fmtRatio(detail.valuation.item.psTtm)} big />
+                  <Metric label="市现率 PCF (TTM)" value={fmtRatio(detail.valuation.item.pcfTtm)} big />
+                </dl>
+                <p className="pt-4 text-xs leading-relaxed text-[var(--dim)]">
+                  TTM 为最近连续 12 个月口径，MRQ 为最近一个已披露报告期口径。净利润或现金流为负时，PE / PCF 可能为负或为空，不宜直接按大小判断贵贱。
+                </p>
+              </>
+            ) : (
+              <SectionError title="估值" error="接口未返回该股票的估值数据" />
+            )}
+            <SourceLine
+              extra={
+                detail.valuation.timestamp
+                  ? `数据时间 ${fmtDateTime(new Date(detail.valuation.timestamp).toISOString())}`
+                  : undefined
+              }
+            />
+          </Section>
+
+          {/* 板块同行 / 股东户数 / 主营业务（来自 Muse 分析的 profile） */}
+          <ProfileSections
+            refStock={refStock}
+            detail={detail}
+            analysis={props.analysis}
+            analysisLoading={props.analysisLoading}
+          />
+
+          {/* 财务指标 */}
+          <Section
+            title="财务指标"
+            subtitle={
+              detail.financial.report
+                ? `报告期 ${reportLabel(detail.financial.report)}`
+                : undefined
+            }
+          >
+            {refStock.assetType === "fund-etf" ? (
+              <p className="text-sm leading-relaxed text-[var(--dim)]">
+                ETF 不适用个股财报指标。成分股质量和跟踪误差请看基金定期报告。
+              </p>
+            ) : detail.financial.error ? (
+              <SectionError title="财务指标" error={detail.financial.error} />
+            ) : (
+              <FinancialView detail={detail} />
+            )}
+            <SourceLine
+              extra={
+                detail.financial.report
+                  ? `报告期 ${reportLabel(detail.financial.report)}`
+                  : undefined
+              }
+            />
+          </Section>
+        </>
+      )}
+    </section>
+  );
+}
+
+// ---- valuation tier （低估 / 合理 / 偏高 / 高估） ----
+// One judgment, two places: the badge in the 估值 section and the tier in
+// Muse 分析 come from the same analysis field, so they never disagree.
+// Before an analysis exists, a preliminary tier is derived from PE/PB and
+// earnings growth and labeled as such; the analysis tier replaces it.
+
+type ValuationTier = "低估" | "合理" | "偏高" | "高估" | "不适用";
+
+const TIER_STYLE: Record<ValuationTier, { color: string; bg: string }> = {
+  低估: { color: "var(--tier-low)", bg: "var(--tier-low-bg)" },
+  合理: { color: "var(--tier-fair)", bg: "var(--tier-fair-bg)" },
+  偏高: { color: "var(--tier-high)", bg: "var(--tier-high-bg)" },
+  高估: { color: "var(--tier-over)", bg: "var(--tier-over-bg)" },
+  不适用: { color: "var(--dim)", bg: "var(--surface-alt)" },
+};
+
+function TierBadge(props: { tier: ValuationTier | null; big?: boolean }) {
+  const style = props.tier
+    ? TIER_STYLE[props.tier]
+    : { color: "var(--dim)", bg: "var(--surface-alt)" };
+  return (
+    <span
+      className={`inline-flex shrink-0 items-center rounded-full font-bold ${
+        props.big ? "px-3.5 py-1.5 text-lg" : "px-2.5 py-0.5 text-sm"
+      }`}
+      style={{ color: style.color, backgroundColor: style.bg }}
+    >
+      {props.tier ?? "暂无法判断"}
+    </span>
+  );
+}
+
+interface TierJudgment {
+  tier: ValuationTier | null;
+  basis: string;
+  source: "analysis" | "preliminary";
+}
+
+// Analyses cached before the structured tier field used 便宜/偏贵/过贵;
+// map those words onto the current tier names.
+function tierFromText(text: string): ValuationTier | null {
+  const match = text.match(/低估|便宜|(?<!不)合理|偏高|偏贵|高估|过贵|不适用/);
+  if (!match) return null;
+  const word = match[0];
+  if (word === "便宜") return "低估";
+  if (word === "偏贵") return "偏高";
+  if (word === "过贵") return "高估";
+  return word as ValuationTier;
+}
+
+function basisExcerpt(text: string): string {
+  const sentences = text.split(/(?<=。)/).filter((s) => s.trim());
+  let out = "";
+  for (const sentence of sentences) {
+    if (out && out.length + sentence.length > 120) break;
+    out += sentence;
+    if (out.length >= 60) break;
+  }
+  return out.trim() || text.slice(0, 120);
+}
+
+function judgmentFromAnalysis(a: Analysis): TierJudgment {
+  const tier =
+    a.valuationTier ?? tierFromText(a.valuation) ?? tierFromText(a.verdict);
+  return {
+    tier,
+    basis: a.valuationBasis.trim() || basisExcerpt(a.valuation),
+    source: "analysis",
+  };
+}
+
+function indicatorValue(detail: Detail, ids: string[]): number | null {
+  for (const ability of detail.financial.abilities) {
+    for (const indicator of ability.indicators) {
+      if (ids.includes(indicator.indexId) && indicator.value !== null) {
+        const value = Number.parseFloat(indicator.value);
+        if (Number.isFinite(value)) return value;
+      }
+    }
+  }
+  return null;
+}
+
+const TIER_ORDER: ValuationTier[] = ["低估", "合理", "偏高", "高估"];
+
+// Preliminary tier from absolute PE/PB matched against earnings growth,
+// shown only until a Muse analysis exists.
+function preliminaryJudgment(detail: Detail): TierJudgment | null {
+  const item = detail.valuation.item;
+  if (!item) return null;
+  const pe = item.peTtm ?? item.peMrq;
+  const peLabel = item.peTtm !== null ? "TTM" : "MRQ";
+  const pb = item.pbMrq;
+  const profitGrowth = indicatorValue(detail, [
+    "calculate_parent_holder_net_profit_yoy_growth_ratio",
+    "net_profit_yoy_growth_ratio",
+  ]);
+  const report = detail.financial.report
+    ? reportLabel(detail.financial.report)
+    : null;
+  const facts: string[] = [];
+  if (pe !== null) facts.push(`PE(${peLabel}) ${pe.toFixed(1)} 倍`);
+  if (pb !== null) facts.push(`PB ${pb.toFixed(1)} 倍`);
+  if (profitGrowth !== null) {
+    facts.push(
+      `归母净利润同比 ${profitGrowth >= 0 ? "+" : ""}${profitGrowth.toFixed(1)}%${report ? `（${report}）` : ""}`,
+    );
+  }
+  if (pe === null || pe <= 0) {
+    return {
+      tier: null,
+      basis: `${facts.join("、") || "估值数据不全"}。净利润为负或 PE 不适用，单看 PE/PB 无法判断贵贱。`,
+      source: "preliminary",
+    };
+  }
+  let idx: number;
+  let method: string;
+  if (profitGrowth !== null && profitGrowth >= 5) {
+    const peg = pe / profitGrowth;
+    idx = peg < 0.7 ? 0 : peg <= 1.3 ? 1 : peg <= 2 ? 2 : 3;
+    method = `PEG 约 ${peg.toFixed(2)}`;
+  } else {
+    idx = pe < 12 ? 0 : pe < 25 ? 1 : pe < 40 ? 2 : 3;
+    if (profitGrowth !== null && profitGrowth < 0) idx = Math.min(3, idx + 1);
+    method = "按 PE 绝对水平与增速匹配";
+  }
+  if (pb !== null && pb >= 10 && idx < 2) idx = 2;
+  if (pb !== null && pb <= 1.2 && pe <= 15) idx = 0;
+  return {
+    tier: TIER_ORDER[idx] ?? null,
+    basis: `${facts.join("、")}，${method}初步判断为${TIER_ORDER[idx] ?? ""}。`,
+    source: "preliminary",
+  };
+}
+
+function ValuationTierBanner(props: {
+  detail: Detail;
+  analysis: Analysis | null;
+  analysisLoading: boolean;
+}) {
+  const judgment = props.analysis
+    ? judgmentFromAnalysis(props.analysis)
+    : preliminaryJudgment(props.detail);
+  if (!judgment) return null;
+  const bg = judgment.tier
+    ? TIER_STYLE[judgment.tier].bg
+    : "var(--surface-alt)";
+  return (
+    <div
+      className="mb-4 flex items-start gap-3 rounded-xl p-3.5"
+      style={{ backgroundColor: bg }}
+      role="status"
+      aria-label={`估值判断：${judgment.tier ?? "暂无法判断"}`}
+    >
+      <TierBadge tier={judgment.tier} big />
+      <div className="min-w-0">
+        <p className="text-sm leading-relaxed">{judgment.basis}</p>
+        <p className="pt-1 text-xs text-[var(--dim)]">
+          {judgment.source === "analysis"
+            ? "Muse 分析判断，与上方分析的估值合理性一致"
+            : props.analysisLoading
+              ? "初步判断 · Muse 分析生成中，完成后以分析档位为准"
+              : "初步判断 · 尚未生成 Muse 分析，生成后以分析档位为准"}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+// ---- company profile: fair value / sector & peers / shareholders /
+// main business. Structured fields from the Muse analysis (profile);
+// each block carries its own source + date, and a block that could not
+// be sourced says so instead of showing invented numbers.
+
+type Profile = NonNullable<Analysis["profile"]>;
+
+function rangeText(low: number | null, high: number | null, unit: string): string {
+  if (low === null && high === null) return "--";
+  if (low === null || high === null) return `${fmtRatio(low ?? high)} ${unit}`;
+  return `${fmtRatio(low)}–${fmtRatio(high)} ${unit}`;
+}
+
+function FairValueBlock(props: {
+  analysis: Analysis | null;
+  analysisLoading: boolean;
+}) {
+  const fv = props.analysis?.profile?.fairValue ?? null;
+  if (!fv) {
+    return (
+      <p className="pb-4 text-sm leading-relaxed text-[var(--dim)]">
+        {props.analysisLoading
+          ? "合理估值区间生成中：Muse 正在结合盈利增速、ROE 与板块水平推导…"
+          : "合理估值区间随 Muse 分析一并生成，生成后在这里标注合理 PE/PB 与合理股价区间。"}
+      </p>
+    );
+  }
+  if (fv.unavailableReason && fv.priceLow === null && fv.priceHigh === null) {
+    return (
+      <div className="mb-4 rounded-xl bg-[var(--surface-alt)] p-3.5">
+        <h3 className="text-sm font-semibold">合理估值区间</h3>
+        <p className="pt-1 text-sm leading-relaxed text-[var(--dim)]">
+          暂时推导不出：{fv.unavailableReason}
+        </p>
+      </div>
+    );
+  }
+  const low = fv.priceLow;
+  const high = fv.priceHigh;
+  const cur = fv.currentPrice;
+  let markerPct: number | null = null;
+  let bandLeft = 0;
+  let bandWidth = 100;
+  if (low !== null && high !== null && high > low) {
+    const lo = Math.min(low, cur ?? low);
+    const hi = Math.max(high, cur ?? high);
+    const pad = (hi - lo) * 0.12 || 1;
+    const scaleMin = lo - pad;
+    const scaleMax = hi + pad;
+    bandLeft = ((low - scaleMin) / (scaleMax - scaleMin)) * 100;
+    bandWidth = ((high - low) / (scaleMax - scaleMin)) * 100;
+    if (cur !== null) {
+      markerPct = ((cur - scaleMin) / (scaleMax - scaleMin)) * 100;
+    }
+  }
+  return (
+    <div className="mb-4 rounded-xl border border-[var(--border)] bg-[var(--surface-alt)] p-3.5">
+      <h3 className="text-sm font-semibold">合理估值应该是什么</h3>
+      <dl className="grid grid-cols-3 gap-x-3 gap-y-3 pt-3">
+        <Metric label="合理 PE" value={rangeText(fv.peLow, fv.peHigh, "倍")} />
+        <Metric label="合理 PB" value={rangeText(fv.pbLow, fv.pbHigh, "倍")} />
+        <Metric
+          label="合理股价区间"
+          value={
+            low !== null || high !== null
+              ? `${fmtPrice(low)}–${fmtPrice(high)} 元`
+              : "--"
+          }
+        />
+      </dl>
+      {low !== null && high !== null && (
+        <div
+          className="relative mt-5 h-2.5 rounded-full bg-[var(--border)]"
+          role="img"
+          aria-label={`合理股价区间 ${fmtPrice(low)} 到 ${fmtPrice(high)} 元${cur !== null ? `，当前价 ${fmtPrice(cur)} 元` : ""}`}
+        >
+          <div
+            className="absolute top-0 h-full rounded-full"
+            style={{
+              left: `${bandLeft}%`,
+              width: `${bandWidth}%`,
+              backgroundColor: "var(--tier-fair)",
+              opacity: 0.55,
+            }}
+          />
+          {markerPct !== null && cur !== null && (
+            <div
+              className="absolute -top-1 h-4.5 w-1 rounded-full"
+              style={{
+                left: `calc(${markerPct}% - 2px)`,
+                height: "1.125rem",
+                backgroundColor: "var(--accent)",
+              }}
+              title={`当前价 ${fmtPrice(cur)} 元`}
+            />
+          )}
+        </div>
+      )}
+      <div className="num flex justify-between pt-1.5 text-xs text-[var(--dim)]">
+        <span>合理区间 {fmtPrice(low)} 元</span>
+        {cur !== null && (
+          <span style={{ color: "var(--accent)" }}>当前价 {fmtPrice(cur)} 元</span>
+        )}
+        <span>{fmtPrice(high)} 元</span>
+      </div>
+      {fv.position && (
+        <p className="pt-2 text-sm font-medium leading-relaxed">{fv.position}</p>
+      )}
+      {fv.basis && (
+        <p className="pt-1 text-sm leading-relaxed text-[var(--dim)]">
+          推导依据：{fv.basis}
+        </p>
+      )}
+      <p className="pt-2 text-xs leading-relaxed text-[var(--dim)]">
+        Muse 按盈利增速、ROE 与板块水平推导的估计区间，不是目标价承诺。所用行情、估值与财报数据由同花顺金融数据
+        API 提供
+        {props.analysis?.dataTime
+          ? `（行情数据时间 ${props.analysis.dataTime}）`
+          : ""}
+        {props.analysis
+          ? `，推导于 ${fmtDateTime(props.analysis.generatedAt)}`
+          : ""}
+        。
+      </p>
+    </div>
+  );
+}
+
+function ProfileSourceLine(props: { source: string; asOf: string }) {
+  if (!props.source && !props.asOf) return null;
+  return (
+    <p className="pt-4 text-xs leading-relaxed text-[var(--dim)]">
+      {props.source ? `来源：${props.source}` : ""}
+      {props.source && props.asOf ? " · " : ""}
+      {props.asOf ? `数据日期：${props.asOf}` : ""}
+    </p>
+  );
+}
+
+function ProfileSections(props: {
+  refStock: StockRef;
+  detail: Detail;
+  analysis: Analysis | null;
+  analysisLoading: boolean;
+}) {
+  const profile: Profile | null = props.analysis?.profile ?? null;
+  const isEtf = props.refStock.assetType === "fund-etf";
+  if (!profile) {
+    return (
+      <Section title={isEtf ? "跟踪指数与成分方向" : "板块 · 股东 · 主营业务"}>
+        <p className="text-sm leading-relaxed text-[var(--dim)]">
+          {props.analysisLoading
+            ? "Muse 正在查所属板块与同行对比、股东户数和营收构成，通常需要一两分钟…"
+            : "随 Muse 分析一并生成：所属板块与同行对比、股东户数、公司主要靠什么营收。"}
+        </p>
+      </Section>
+    );
+  }
+  const sector = profile.sector;
+  const holders = profile.shareholders;
+  const business = profile.mainBusiness;
+  const selfItem = props.detail.valuation.item;
+  return (
+    <>
+      <Section
+        title={isEtf ? "跟踪指数与成分方向" : "所属板块与同行对比"}
+        subtitle={sector?.industry || undefined}
+      >
+        {!sector || (sector.unavailableReason && !sector.industry) ? (
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
+            板块资料查不到{sector?.unavailableReason ? `：${sector.unavailableReason}` : "。"}
+          </p>
+        ) : (
+          <>
+            {sector.concepts.length > 0 && (
+              <ul className="flex flex-wrap gap-1.5 pb-3" aria-label="概念板块">
+                {sector.concepts.map((concept) => (
+                  <li
+                    key={concept}
+                    className="rounded-full bg-[var(--surface-alt)] px-2.5 py-1 text-xs"
+                  >
+                    {concept}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {(sector.sectorPeMedian !== null || sector.sectorPbMedian !== null) && (
+              <dl className="grid grid-cols-2 gap-x-3 gap-y-4 sm:grid-cols-3">
+                <Metric
+                  label={`${sector.sectorName || "板块"} PE 中位数`}
+                  value={
+                    sector.sectorPeMedian !== null
+                      ? `${fmtRatio(sector.sectorPeMedian)} 倍`
+                      : "--"
+                  }
+                  big
+                />
+                <Metric
+                  label={`${sector.sectorName || "板块"} PB 中位数`}
+                  value={
+                    sector.sectorPbMedian !== null
+                      ? `${fmtRatio(sector.sectorPbMedian)} 倍`
+                      : "--"
+                  }
+                  big
+                />
+                {sector.sectorSampleSize !== null && (
+                  <Metric
+                    label="中位数样本"
+                    value={`${Math.round(sector.sectorSampleSize)} 只成分股`}
+                    big
+                  />
+                )}
+              </dl>
+            )}
+            {sector.comparison && (
+              <p className="pt-3 text-base leading-relaxed">{sector.comparison}</p>
+            )}
+            {sector.peers.length > 0 && (
+              <div className="pt-4">
+                <h3 className="text-sm font-semibold text-[var(--dim)]">
+                  代表性同行对比
+                </h3>
+                <table className="mt-2 w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-[var(--border)] text-left text-xs text-[var(--dim)]">
+                      <th scope="col" className="py-2 pr-2 font-medium">公司</th>
+                      <th scope="col" className="py-2 pr-2 text-right font-medium">PE (TTM)</th>
+                      <th scope="col" className="py-2 text-right font-medium">PB (MRQ)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="num">
+                    {!isEtf && (
+                      <tr
+                        className="border-b border-[var(--border)] font-semibold"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        <td className="py-2 pr-2">
+                          {props.refStock.name}（本股）
+                        </td>
+                        <td className="py-2 pr-2 text-right">
+                          {fmtRatio(selfItem?.peTtm)}
+                        </td>
+                        <td className="py-2 text-right">
+                          {fmtRatio(selfItem?.pbMrq)}
+                        </td>
+                      </tr>
+                    )}
+                    {sector.peers.map((peer) => (
+                      <tr
+                        key={`${peer.name}-${peer.thscode ?? ""}`}
+                        className="border-b border-[var(--border)]"
+                      >
+                        <td className="py-2 pr-2">
+                          {peer.name}
+                          {peer.thscode ? (
+                            <span className="pl-1 text-xs text-[var(--dim)]">
+                              {peer.thscode}
+                            </span>
+                          ) : null}
+                        </td>
+                        <td className="py-2 pr-2 text-right">{fmtRatio(peer.peTtm)}</td>
+                        <td className="py-2 text-right">{fmtRatio(peer.pbMrq)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <ProfileSourceLine source={sector.source} asOf={sector.asOf} />
+          </>
+        )}
+      </Section>
+
+      <Section
+        title={isEtf ? "持有人户数" : "股东户数"}
+        subtitle={holders?.period || undefined}
+      >
+        {!holders || (holders.count === null && holders.unavailableReason) ? (
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
+            股东户数查不到{holders?.unavailableReason ? `：${holders.unavailableReason}` : "。"}
+          </p>
+        ) : (
+          <>
+            <dl className="grid grid-cols-2 gap-x-3 gap-y-4 sm:grid-cols-3">
+              <Metric label="最新股东户数" value={fmtHolderCount(holders.count)} big />
+              <Metric label="上一期" value={fmtHolderCount(holders.prevCount)} big />
+              <Metric
+                label="环比变化"
+                value={
+                  holders.changePct !== null ? fmtPct(holders.changePct) : "--"
+                }
+                big
+              />
+            </dl>
+            {holders.trend.length > 1 && (
+              <ul className="pt-4" aria-label="股东户数趋势">
+                {holders.trend.map((point) => {
+                  const maxCount = Math.max(
+                    ...holders.trend.map((p) => p.count),
+                    1,
+                  );
+                  return (
+                    <li
+                      key={`${point.period}-${point.count}`}
+                      className="flex items-center gap-3 py-1 text-sm"
+                    >
+                      <span className="w-28 shrink-0 text-[var(--dim)]">
+                        {point.period}
+                      </span>
+                      <span className="h-2.5 flex-1 overflow-hidden rounded-full bg-[var(--surface-alt)]">
+                        <span
+                          className="block h-full rounded-full"
+                          style={{
+                            width: `${(point.count / maxCount) * 100}%`,
+                            backgroundColor: "var(--tier-fair)",
+                            opacity: 0.6,
+                          }}
+                        />
+                      </span>
+                      <span className="num w-24 shrink-0 text-right">
+                        {fmtHolderCount(point.count)}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            {holders.interpretation && (
+              <p className="pt-3 text-base leading-relaxed">
+                {holders.interpretation}
+              </p>
+            )}
+            <p className="pt-2 text-xs leading-relaxed text-[var(--dim)]">
+              户数减少通常意味着筹码趋于集中，增加则趋于分散；只是参考信号，不能单独判断主力进出。
+            </p>
+            <ProfileSourceLine source={holders.source} asOf={holders.asOf} />
+          </>
+        )}
+      </Section>
+
+      <Section
+        title={isEtf ? "成分方向" : "主营业务与营收构成"}
+        subtitle={business?.period || undefined}
+      >
+        {!business || (!business.summary && business.unavailableReason) ? (
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
+            营收构成查不到{business?.unavailableReason ? `：${business.unavailableReason}` : "。"}
+          </p>
+        ) : (
+          <>
+            {business.summary && (
+              <p className="text-base leading-relaxed">{business.summary}</p>
+            )}
+            {business.revenueMix.length > 0 && (
+              <ul className="pt-4" aria-label="收入构成">
+                {business.revenueMix.map((item) => (
+                  <li key={item.name} className="py-1.5">
+                    <div className="flex items-baseline justify-between gap-3 text-sm">
+                      <span>{item.name}</span>
+                      <span className="num shrink-0 font-medium">
+                        {item.sharePct !== null
+                          ? `${item.sharePct.toFixed(1)}%`
+                          : "--"}
+                        {item.revenueText ? (
+                          <span className="pl-2 font-normal text-[var(--dim)]">
+                            {item.revenueText}
+                          </span>
+                        ) : null}
+                      </span>
+                    </div>
+                    {item.sharePct !== null && (
+                      <div className="mt-1.5 h-2.5 overflow-hidden rounded-full bg-[var(--surface-alt)]">
+                        <div
+                          className="h-full rounded-full"
+                          style={{
+                            width: `${Math.max(0, Math.min(100, item.sharePct))}%`,
+                            backgroundColor: "var(--accent)",
+                            opacity: 0.75,
+                          }}
+                        />
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {business.unavailableReason && (
+              <p className="pt-3 text-sm leading-relaxed text-[var(--dim)]">
+                {business.unavailableReason}
+              </p>
+            )}
+            <ProfileSourceLine source={business.source} asOf={business.asOf} />
+          </>
+        )}
+      </Section>
+    </>
+  );
+}
+
+function fmtHolderCount(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "--";
+  if (Math.abs(value) >= 1e4) return `${(value / 1e4).toFixed(2)} 万户`;
+  return `${Math.round(value)} 户`;
+}
+
+function AnalysisSection(props: {
+  analysis: Analysis | null;
+  loading: boolean;
+  error: string | null;
+  onRefresh: () => void;
+}) {
+  const a = props.analysis;
+  const blocks: [string, string][] = a
+    ? a.bigNews || a.riskAnalysis
+      ? [
+          ["大新闻", a.bigNews],
+          ["估值合理性", a.valuation],
+          ["风险分析", a.riskAnalysis],
+          ["走势背景", a.trendBrief],
+        ].filter(([, text]) => text) as [string, string][]
+      : [
+          ["走势判断", a.trend],
+          ["估值判断", a.valuation],
+          ["财报质量", a.financial],
+          ["资金与消息", a.capitalNews],
+          ["结论", a.conclusion],
+        ].filter(([, text]) => text) as [string, string][]
+    : [];
+  const tier = a ? judgmentFromAnalysis(a).tier : null;
+  // Red-flag the risk section only when the analysis actually found a
+  // risk worth flagging; "暂无明显风险" stays in normal colors.
+  const noRiskText =
+    !!a &&
+    a.risks.length === 0 &&
+    /暂无明显风险|无明显风险|没有明显风险|风险较低|风险不大/.test(a.riskAnalysis);
+  const showRisk =
+    !!a &&
+    a.hasRisk &&
+    !noRiskText &&
+    (a.risks.length > 0 || a.riskAnalysis.trim() !== "");
+  const hasRiskBlock = blocks.some(([title]) => title === "风险分析");
+  const riskList = a && a.risks.length > 0 && (
+    <ul
+      className="list-disc space-y-1 pl-5 pt-1 text-base leading-relaxed"
+      style={showRisk ? { color: "var(--risk)" } : undefined}
+    >
+      {a.risks.map((risk) => (
+        <li key={risk}>{risk}</li>
+      ))}
+    </ul>
+  );
+  return (
+    <section className="mt-6 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex items-baseline justify-between gap-3">
+        <h2 className="text-lg font-semibold">Muse 分析</h2>
+        <button
+          type="button"
+          aria-label="重新生成分析"
+          disabled={props.loading}
+          onClick={props.onRefresh}
+          className="shrink-0 text-sm text-[var(--dim)] underline underline-offset-4 disabled:opacity-60"
+        >
+          {props.loading ? (
+            <span className="flex items-center gap-1.5">
+              <Spinner label="分析生成中" /> 分析中…
+            </span>
+          ) : (
+            "重新分析"
+          )}
+        </button>
+      </div>
+      {props.loading && !a && (
+        <p
+          role="status"
+          className="flex items-center gap-2 pt-3 text-sm leading-relaxed text-[var(--dim)]"
+        >
+          <Spinner label="分析生成中" />
+          Muse 正在梳理大新闻、合理估值、板块同行、股东户数、营收构成和风险，通常需要几分钟…
+        </p>
+      )}
+      {props.loading && a && (
+        <p
+          role="status"
+          className="flex items-center gap-2 pt-3 text-sm text-[var(--dim)]"
+        >
+          <Spinner label="分析生成中" />
+          正在重新分析，下方先显示上一版…
+        </p>
+      )}
+      {props.error && !a && (
+        <div className="pt-3">
+          <p role="alert" className="text-sm text-[var(--up)]">
+            分析生成失败：{props.error}
+          </p>
+          <button
+            type="button"
+            aria-label="重试生成分析"
+            onClick={props.onRefresh}
+            className="mt-3 rounded-xl bg-[var(--accent)] px-5 py-2 text-sm font-medium text-[var(--on-accent)]"
+          >
+            重试
+          </button>
+        </div>
+      )}
+      {props.error && a && (
+        <p role="alert" className="pt-3 text-sm text-[var(--up)]">
+          重新分析失败：{props.error}，下方是上一版。
+        </p>
+      )}
+      {a && (
+        <>
+          <p className="pt-3 text-base font-medium leading-relaxed">{a.verdict}</p>
+          {blocks.map(([title, text]) => {
+            if (title === "风险分析" && showRisk) {
+              return (
+                <div
+                  key={title}
+                  className="mt-4 rounded-xl border p-3.5"
+                  style={{
+                    backgroundColor: "var(--risk-bg)",
+                    borderColor: "var(--risk-border)",
+                  }}
+                >
+                  <h3
+                    className="text-base font-bold"
+                    style={{ color: "var(--risk)" }}
+                  >
+                    风险分析
+                  </h3>
+                  <p className="pt-1 text-base leading-relaxed">{text}</p>
+                  {riskList && (
+                    <>
+                      <h4
+                        className="pt-3 text-sm font-bold"
+                        style={{ color: "var(--risk)" }}
+                      >
+                        风险点
+                      </h4>
+                      {riskList}
+                    </>
+                  )}
+                </div>
+              );
+            }
+            return (
+              <div key={title} className="pt-4">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm font-semibold text-[var(--dim)]">
+                    {title}
+                  </h3>
+                  {(title === "估值合理性" || title === "估值判断") && tier && (
+                    <TierBadge tier={tier} />
+                  )}
+                </div>
+                <p className="pt-1 text-base leading-relaxed">{text}</p>
+              </div>
+            );
+          })}
+          {!hasRiskBlock && riskList && (
+            <div
+              className={
+                showRisk ? "mt-4 rounded-xl border p-3.5" : "pt-4"
+              }
+              style={
+                showRisk
+                  ? {
+                      backgroundColor: "var(--risk-bg)",
+                      borderColor: "var(--risk-border)",
+                    }
+                  : undefined
+              }
+            >
+              <h3
+                className={
+                  showRisk
+                    ? "text-base font-bold"
+                    : "text-sm font-semibold text-[var(--dim)]"
+                }
+                style={showRisk ? { color: "var(--risk)" } : undefined}
+              >
+                风险点
+              </h3>
+              {riskList}
+            </div>
+          )}
+          <p className="pt-4 text-xs leading-relaxed text-[var(--dim)]">
+            分析生成于 {fmtDateTime(a.generatedAt)}
+            {a.dataTime ? ` · 行情数据时间 ${a.dataTime}` : ""}，基于同花顺金融数据
+            API 的行情、估值、财报与新闻，板块/股东/营收构成另注公开来源。仅供参考，不构成投资建议。
+          </p>
+        </>
+      )}
+    </section>
+  );
+}
+
+function Section(props: { title: string; subtitle?: string; children: ReactNode }) {
+  return (
+    <section className="mt-6 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex flex-wrap items-baseline gap-x-3 pb-4">
+        <h2 className="text-lg font-semibold">{props.title}</h2>
+        {props.subtitle && (
+          <span className="text-sm text-[var(--dim)]">{props.subtitle}</span>
+        )}
+      </div>
+      {props.children}
+    </section>
+  );
+}
+
+function SourceLine({ extra }: { extra?: string }) {
+  return (
+    <p className="pt-4 text-xs text-[var(--dim)]">
+      数据由同花顺金融数据 API 提供{extra ? ` · ${extra}` : ""}
+    </p>
+  );
+}
+
+function SectionError({ title, error }: { title: string; error: string }) {
+  return (
+    <p role="alert" className="text-sm leading-relaxed text-[var(--up)]">
+      {title}数据获取失败：{error}。可以点上方「刷新」重试。
+    </p>
+  );
+}
+
+function Metric(props: { label: string; value: string; big?: boolean }) {
+  return (
+    <div>
+      <dt className="text-xs text-[var(--dim)]">{props.label}</dt>
+      <dd
+        className={`num pt-1 font-semibold ${props.big ? "text-2xl" : "text-base"}`}
+      >
+        {props.value}
+      </dd>
+    </div>
+  );
+}
+
+type Bar = Detail["history"]["bars"][number];
+
+function PriceChart({ bars }: { bars: Bar[] }) {
+  const points = useMemo(
+    () =>
+      bars.filter(
+        (bar): bar is Bar & { close: number } => bar.close !== null,
+      ),
+    [bars],
+  );
+  const [inspect, setInspect] = useState<number | null>(null);
+  if (points.length < 2) {
+    return <SectionError title="走势" error="历史收盘价数据不足" />;
+  }
+  const closes = points.map((p) => p.close);
+  const min = Math.min(...closes);
+  const max = Math.max(...closes);
+  const first = points[0] as Bar & { close: number };
+  const last = points[points.length - 1] as Bar & { close: number };
+  const periodPct = ((last.close - first.close) / first.close) * 100;
+  const up = periodPct >= 0;
+  const color = up ? "var(--up)" : "var(--down)";
+
+  const W = 720;
+  const H = 240;
+  const PAD = 8;
+  const span = max - min || 1;
+  const x = (i: number) => PAD + (i / (points.length - 1)) * (W - PAD * 2);
+  const y = (v: number) => PAD + (1 - (v - min) / span) * (H - PAD * 2);
+  const line = points
+    .map((p, i) => `${i === 0 ? "M" : "L"}${x(i).toFixed(1)},${y(p.close).toFixed(1)}`)
+    .join(" ");
+  const area = `${line} L${x(points.length - 1).toFixed(1)},${H} L${x(0).toFixed(1)},${H} Z`;
+
+  const shown =
+    inspect !== null ? (points[inspect] ?? last) : last;
+  const shownIndex = inspect !== null ? inspect : points.length - 1;
+
+  function onPointer(event: PointerEvent<SVGSVGElement>) {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const ratio = (event.clientX - rect.left) / rect.width;
+    const index = Math.round(ratio * (points.length - 1));
+    setInspect(Math.max(0, Math.min(points.length - 1, index)));
+  }
+
+  return (
+    <div>
+      <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 pb-2">
+        <span className="text-sm text-[var(--dim)]">
+          {fmtDate(new Date(shown.dateMs).toISOString())} 收盘
+        </span>
+        <span className="num text-xl font-semibold">{fmtPrice(shown.close)}</span>
+        <span className="text-sm text-[var(--dim)]">
+          近一年{" "}
+          <span className="num font-medium" style={{ color }}>
+            {fmtPct(periodPct)}
+          </span>
+        </span>
+        <span className="num text-sm text-[var(--dim)]">
+          高 {fmtPrice(max)} · 低 {fmtPrice(min)}
+        </span>
+      </div>
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="block h-44 w-full touch-pan-y sm:h-56"
+        role="img"
+        aria-label={`近一年收盘价走势，从 ${fmtPrice(first.close)} 到 ${fmtPrice(last.close)}，涨跌幅 ${fmtPct(periodPct)}。在图上滑动可查看每根日 K 的收盘价。`}
+        onPointerDown={onPointer}
+        onPointerMove={(event) => {
+          if (event.buttons > 0 || event.pointerType === "mouse") {
+            onPointer(event);
+          }
+        }}
+        onPointerLeave={() => setInspect(null)}
+      >
+        <path d={area} fill={color} opacity={0.12} />
+        <path
+          d={line}
+          fill="none"
+          stroke={color}
+          strokeWidth={2.5}
+          vectorEffect="non-scaling-stroke"
+        />
+        <line
+          x1={x(shownIndex)}
+          x2={x(shownIndex)}
+          y1={0}
+          y2={H}
+          stroke="var(--dim)"
+          strokeWidth={1}
+          strokeDasharray="4 4"
+          vectorEffect="non-scaling-stroke"
+        />
+        <circle
+          cx={x(shownIndex)}
+          cy={y(shown.close)}
+          r={5}
+          fill={color}
+          stroke="var(--surface)"
+          strokeWidth={2}
+          vectorEffect="non-scaling-stroke"
+        />
+      </svg>
+      <div className="num flex justify-between pt-1 text-xs text-[var(--dim)]">
+        <span>{fmtDate(new Date(first.dateMs).toISOString())}</span>
+        <span>
+          {fmtDate(
+            new Date(
+              (points[Math.floor(points.length / 2)] as Bar).dateMs,
+            ).toISOString(),
+          )}
+        </span>
+        <span>{fmtDate(new Date(last.dateMs).toISOString())}</span>
+      </div>
+      <p className="pt-2 text-xs text-[var(--dim)]">
+        共 {points.length} 根日 K，前复权。在图上滑动查看每日收盘价。
+      </p>
+    </div>
+  );
+}
+
+const ABILITY_NAMES: Record<string, string> = {
+  growth: "成长能力",
+  profitability: "盈利能力",
+  solvency: "偿债能力",
+  operation: "营运能力",
+  "cash-flow": "现金流",
+};
+
+// index_id -> [中文名, 单位]
+const INDICATOR_NAMES: Record<string, [string, string]> = {
+  calculate_operating_income_yoy_growth_ratio: ["营业收入同比增长率", "%"],
+  operating_income_yoy_growth_ratio: ["营业收入同比增长率", "%"],
+  calculate_parent_holder_net_profit_yoy_growth_ratio: ["归母净利润同比增长率", "%"],
+  net_profit_yoy_growth_ratio: ["净利润同比增长率", "%"],
+  calculate_operating_profit_yoy_growth_ratio: ["营业利润同比增长率", "%"],
+  operating_profit_yoy_growth_ratio: ["营业利润同比增长率", "%"],
+  total_assets_growth_ratio: ["总资产增长率", "%"],
+  sale_gross_margin: ["销售毛利率", "%"],
+  sale_net_interest_ratio: ["销售净利率", "%"],
+  index_weighted_avg_roe: ["净资产收益率 ROE", "%"],
+  index_deduct_weighted_avg_roe: ["扣非加权净资产收益率", "%"],
+  total_assets_net_ratio: ["总资产收益率", "%"],
+  current_ratio: ["流动比率", ""],
+  quick_ratio: ["速动比率", ""],
+  assets_debt_ratio: ["资产负债率", "%"],
+  cash_ratio: ["现金比率", "%"],
+  earned_interest_multiple: ["已获利息倍数", "倍"],
+  long_term_debt_equity_ratio: ["长期负债权益比率", ""],
+  total_assets_turnover_ratio: ["总资产周转率", "次"],
+  inventory_turnover_ratio: ["存货周转率", "次"],
+  current_assets_turnover_ratio: ["流动资产周转率", "次"],
+  receive_account_turnover_ratio: ["应收账款周转率", "次"],
+  cash_operating_index: ["现金营运指数", ""],
+  operating_cash_flow_net_divide_income: ["销售现金比率", "%"],
+  net_profit_cash_content: ["净利润现金含量", "%"],
+  operating_cash_net_yoy_growth_ratio: ["现金流量净额增长率", "%"],
+  cash_meet_invest_ratio: ["现金满足投资比率", ""],
+};
+
+const SUMMARY_IDS: { label: string; ids: string[] }[] = [
+  {
+    label: "营收同比",
+    ids: [
+      "calculate_operating_income_yoy_growth_ratio",
+      "operating_income_yoy_growth_ratio",
+    ],
+  },
+  {
+    label: "净利润同比",
+    ids: [
+      "calculate_parent_holder_net_profit_yoy_growth_ratio",
+      "net_profit_yoy_growth_ratio",
+    ],
+  },
+  { label: "ROE", ids: ["index_weighted_avg_roe"] },
+  { label: "销售毛利率", ids: ["sale_gross_margin"] },
+  { label: "销售净利率", ids: ["sale_net_interest_ratio"] },
+  { label: "资产负债率", ids: ["assets_debt_ratio"] },
+];
+
+function FinancialView({ detail }: { detail: Detail }) {
+  const flat = new Map<string, string | null>();
+  for (const ability of detail.financial.abilities) {
+    for (const indicator of ability.indicators) {
+      flat.set(indicator.indexId, indicator.value);
+    }
+  }
+  if (flat.size === 0) {
+    return <SectionError title="财务指标" error="该报告期接口未返回指标" />;
+  }
+  return (
+    <div>
+      <dl className="grid grid-cols-2 gap-x-3 gap-y-4 sm:grid-cols-3">
+        {SUMMARY_IDS.map(({ label, ids }) => {
+          const id = ids.find((candidate) => flat.has(candidate));
+          const value = id ? flat.get(id) : null;
+          const unit = id ? (INDICATOR_NAMES[id]?.[1] ?? "") : "";
+          return (
+            <Metric
+              key={label}
+              label={label}
+              value={fmtIndicator(value ?? null, unit)}
+              big
+            />
+          );
+        })}
+      </dl>
+      {detail.financial.abilities.map((ability) => (
+        <div key={ability.ability} className="pt-6">
+          <h3 className="text-base font-semibold">
+            {ABILITY_NAMES[ability.ability] ?? ability.ability}
+          </h3>
+          <dl className="grid grid-cols-2 gap-x-3 gap-y-3 pt-3">
+            {ability.indicators.map((indicator) => {
+              const [name, unit] = INDICATOR_NAMES[indicator.indexId] ?? [
+                indicator.indexId,
+                "",
+              ];
+              return (
+                <div
+                  key={indicator.indexId}
+                  className="flex items-baseline justify-between gap-2 border-b border-[var(--border)] pb-2"
+                >
+                  <dt className="text-sm text-[var(--dim)]">{name}</dt>
+                  <dd className="num shrink-0 text-sm font-medium">
+                    {fmtIndicator(indicator.value, unit)}
+                  </dd>
+                </div>
+              );
+            })}
+          </dl>
+        </div>
+      ))}
+      <p className="pt-4 text-xs leading-relaxed text-[var(--dim)]">
+        「--」表示接口未披露该指标。同比增速为与上年同期相比，ROE 为加权平均净资产收益率。
+      </p>
+    </div>
+  );
+}
+
+// ---- formatting ----
+
+function changeColor(value: number | null | undefined): string {
+  if (value === null || value === undefined || value === 0) return "var(--flat)";
+  return value > 0 ? "var(--up)" : "var(--down)";
+}
+
+function fmtPrice(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "--";
+  return Math.abs(value) < 1 ? value.toFixed(3) : value.toFixed(2);
+}
+
+function fmtSigned(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "--";
+  return `${value > 0 ? "+" : ""}${value.toFixed(2)}`;
+}
+
+function fmtPct(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "--";
+  return `${value > 0 ? "+" : ""}${value.toFixed(2)}%`;
+}
+
+function fmtRatio(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "--";
+  return value.toFixed(2);
+}
+
+function fmtVolume(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "--";
+  if (Math.abs(value) >= 1e8) return `${(value / 1e8).toFixed(2)} 亿股`;
+  if (Math.abs(value) >= 1e4) return `${(value / 1e4).toFixed(2)} 万股`;
+  return `${value} 股`;
+}
+
+function fmtTurnover(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "--";
+  if (Math.abs(value) >= 1e8) return `${(value / 1e8).toFixed(2)} 亿元`;
+  if (Math.abs(value) >= 1e4) return `${(value / 1e4).toFixed(2)} 万元`;
+  return `${value.toFixed(2)} 元`;
+}
+
+function fmtIndicator(value: string | null, unit: string): string {
+  if (value === null) return "--";
+  const numValue = Number(value);
+  if (!Number.isFinite(numValue)) return value;
+  const text =
+    Math.abs(numValue) >= 100
+      ? numValue.toFixed(1)
+      : numValue.toFixed(2);
+  return unit ? `${text}${unit}` : text;
+}
+
+function exchangeName(exchange: string | null): string {
+  if (exchange === "SH") return "上交所";
+  if (exchange === "SZ") return "深交所";
+  if (exchange === "BJ") return "北交所";
+  return exchange ?? "";
+}
+
+function reportLabel(report: string): string {
+  const [year, quarter] = report.split("-");
+  const names: Record<string, string> = {
+    "1": "一季报",
+    "2": "中报",
+    "3": "三季报",
+    "4": "年报",
+  };
+  return `${year}年${names[quarter ?? ""] ?? report}`;
+}
+
+// Formatters are constructed once; building Intl.DateTimeFormat per row
+// per render is needlessly expensive on phones.
+const dateTimeFmt = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  month: "numeric",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+const timeFmt = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+const dateFmt = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "numeric",
+  day: "numeric",
+});
+
+function fmtDateTime(iso: string): string {
+  return dateTimeFmt.format(new Date(iso));
+}
+
+function fmtTime(iso: string): string {
+  return timeFmt.format(new Date(iso));
+}
+
+function fmtDate(iso: string): string {
+  return dateFmt.format(new Date(iso));
+}
