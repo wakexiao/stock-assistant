@@ -14,6 +14,16 @@ export const stocks = sqliteTable("stocks", {
   favLastPrice: real("fav_last_price"),
   favChangePct: real("fav_change_pct"),
   favUpdatedAt: integer("fav_updated_at", { mode: "timestamp_ms" }),
+  // Batch valuation snapshot (one 同花顺 call for all tracked stocks,
+  // riding the price-refresh job) + latest profit growth seen in a
+  // detail fetch. Together they feed the preliminary valuation tier
+  // badge in the holdings / watchlist lists when no Muse analysis
+  // exists yet.
+  valPeTtm: real("val_pe_ttm"),
+  valPeMrq: real("val_pe_mrq"),
+  valPbMrq: real("val_pb_mrq"),
+  valProfitGrowth: real("val_profit_growth"),
+  valUpdatedAt: integer("val_updated_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

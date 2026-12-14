@@ -143,6 +143,8 @@ function stockFromRef(
     favChangePct: cached?.favChangePct ?? null,
     favUpdatedAt: cached?.favUpdatedAt ?? null,
     groupIds,
+    valuationTier: cached?.valuationTier ?? null,
+    valuationTierSource: cached?.valuationTierSource ?? null,
   };
 }
 
@@ -1886,15 +1888,18 @@ function GroupPanel(props: {
               <li key={stock.thscode} className="flex items-center gap-1 pr-2">
                 <button
                   type="button"
-                  aria-label={`查看 ${stock.name} ${stock.thscode} 的分析`}
+                  aria-label={`查看 ${stock.name} ${stock.thscode} 的分析${stock.valuationTier ? `，估值${stock.valuationTier}` : ""}`}
                   onClick={() => {
                     if (!sorting) props.onOpen(toRef(stock));
                   }}
                   className="flex min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
                 >
                   <span className="min-w-0">
-                    <span className="block truncate text-base font-medium">
-                      {stock.name}
+                    <span className="flex items-center gap-1.5">
+                      <span className="truncate text-base font-medium">
+                        {stock.name}
+                      </span>
+                      <ListTierBadge stock={stock} />
                     </span>
                     <span className="num block text-sm text-[var(--dim)]">
                       {stock.thscode}
@@ -1966,7 +1971,7 @@ function GroupPanel(props: {
           。
           {sorting
             ? "点 ↑ ↓ 调整顺序，改完自动保存，排好点「完成排序」。"
-            : "点任意一只看大新闻、估值合理性和风险分析。"}
+            : "名称旁标签为估值档位（低估/合理/偏高/高估，带「初」为初步判断），点任意一只看大新闻、估值合理性和风险分析。"}
         </p>
       </section>
 
@@ -2043,13 +2048,16 @@ function HoldingsSection(props: {
             <li key={stock.thscode} className="flex items-center gap-1 pr-2">
               <button
                 type="button"
-                aria-label={`查看持仓 ${stock.name} ${stock.thscode} 的分析`}
+                aria-label={`查看持仓 ${stock.name} ${stock.thscode} 的分析${stock.valuationTier ? `，估值${stock.valuationTier}` : ""}`}
                 onClick={() => props.onOpen(toRef(stock))}
                 className="flex min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
               >
                 <span className="min-w-0">
-                  <span className="block truncate text-base font-medium">
-                    {stock.name}
+                  <span className="flex items-center gap-1.5">
+                    <span className="truncate text-base font-medium">
+                      {stock.name}
+                    </span>
+                    <ListTierBadge stock={stock} />
                   </span>
                   <span className="num block text-sm text-[var(--dim)]">
                     {stock.thscode}
@@ -2097,7 +2105,7 @@ function HoldingsSection(props: {
       <p className="pt-2 text-xs text-[var(--dim)]">
         数据由同花顺金融数据 API 提供
         {updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}
-        。点任意一只看大新闻、估值合理性和风险分析；搜索可添加新持仓。
+        。名称旁标签为估值档位（低估/合理/偏高/高估，带「初」为初步判断，有分析时以分析档位为准）；点任意一只看大新闻、估值合理性和风险分析，搜索可添加新持仓。
       </p>
     </section>
   );
@@ -2726,18 +2734,60 @@ const TIER_STYLE: Record<ValuationTier, { color: string; bg: string }> = {
   不适用: { color: "var(--dim)", bg: "var(--surface-alt)" },
 };
 
-function TierBadge(props: { tier: ValuationTier | null; big?: boolean }) {
+function TierBadge(props: {
+  tier: ValuationTier | null;
+  big?: boolean;
+  small?: boolean;
+}) {
   const style = props.tier
     ? TIER_STYLE[props.tier]
     : { color: "var(--dim)", bg: "var(--surface-alt)" };
   return (
     <span
       className={`inline-flex shrink-0 items-center rounded-full font-bold ${
-        props.big ? "px-3.5 py-1.5 text-lg" : "px-2.5 py-0.5 text-sm"
+        props.big
+          ? "px-3.5 py-1.5 text-lg"
+          : props.small
+            ? "px-1.5 py-px text-[11px] leading-4"
+            : "px-2.5 py-0.5 text-sm"
       }`}
       style={{ color: style.color, backgroundColor: style.bg }}
     >
       {props.tier ?? "暂无法判断"}
+    </span>
+  );
+}
+
+// Small tier badge next to the stock name in the holdings / watchlist
+// lists. The tier itself is computed server-side (analysis tier when a
+// cached Muse analysis exists, preliminary PE/PB/PEG tier otherwise,
+// 不适用 for ETFs) and arrives with the home data, so the list renders
+// immediately and badges fill in when the batch valuation snapshot
+// lands. Preliminary badges carry a 「初」 mark; no tier yet (snapshot
+// not fetched, or PE not meaningful) shows nothing rather than a
+// placeholder that would shift the row.
+function ListTierBadge(props: { stock: HomeStock }) {
+  const { valuationTier: tier, valuationTierSource: source } = props.stock;
+  if (!tier) return null;
+  const style = TIER_STYLE[tier];
+  const label =
+    source === "analysis"
+      ? `估值${tier}（Muse 分析判断）`
+      : source === "preliminary"
+        ? `估值${tier}（初步判断，按 PE/PB 与增速，生成分析后以分析档位为准）`
+        : "估值不适用（ETF）";
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      title={label}
+      className="inline-flex shrink-0 items-center rounded-full px-1.5 py-px text-[11px] font-bold leading-4"
+      style={{ color: style.color, backgroundColor: style.bg }}
+    >
+      {tier}
+      {source === "preliminary" && (
+        <span className="pl-0.5 font-normal opacity-70">初</span>
+      )}
     </span>
   );
 }

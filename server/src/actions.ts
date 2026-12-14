@@ -15,6 +15,11 @@ import * as schema from "./schema";
 
 const DETAIL_CACHE_MS = 10 * 60 * 1000;
 const FAVORITE_FRESH_MS = 5 * 60 * 1000;
+// Valuation snapshot freshness for the list tier badges. PE/PB move with
+// price, but the badge only needs the right band; the snapshot rides the
+// price-refresh job (one extra batched call) and is re-fetched when older
+// than this, or missing entirely.
+const VALUATION_FRESH_MS = 6 * 60 * 60 * 1000;
 const SEARCH_CACHE_MS = 24 * 60 * 60 * 1000;
 const JOB_STALE_MS = 10 * 60 * 1000;
 const ANALYSIS_FRESH_MS = 12 * 60 * 60 * 1000;
@@ -140,6 +145,15 @@ const homeStock = z.object({
   favChangePct: num,
   favUpdatedAt: z.string().nullable(),
   groupIds: z.array(z.number()),
+  // Valuation tier badge shown next to the name in the holdings /
+  // watchlist lists: the cached Muse analysis tier when one exists,
+  // otherwise a preliminary tier from the batch valuation snapshot
+  // (null until that snapshot lands; the list renders without waiting).
+  // ETFs are 不适用.
+  valuationTier: z
+    .enum(["低估", "合理", "偏高", "高估", "不适用"])
+    .nullable(),
+  valuationTierSource: z.enum(["analysis", "preliminary"]).nullable(),
 });
 
 const watchlistGroupOut = z.object({
@@ -295,6 +309,73 @@ const briefingOut = z.object({
   generatedAt: z.string(),
 });
 
+// ---- valuation tier for list badges ----
+// Same judgment as the detail page: a cached Muse analysis tier wins;
+// without one, a preliminary tier from PE/PB (+ profit growth when a
+// detail fetch has seen it). The preliminary formula mirrors the
+// client's preliminaryJudgment exactly (calibrated A-share PEG bands,
+// growth capped at 40%, PE absolute bands as fallback) so list and
+// detail never disagree on the preliminary read.
+
+type ValuationTier = "低估" | "合理" | "偏高" | "高估" | "不适用";
+const TIER_ORDER: ValuationTier[] = ["低估", "合理", "偏高", "高估"];
+
+// Analyses cached before the structured tier field used 便宜/偏贵/过贵.
+function tierFromText(text: string): ValuationTier | null {
+  const match = text.match(/低估|便宜|(?<!不)合理|偏高|偏贵|高估|过贵|不适用/);
+  if (!match) return null;
+  const word = match[0];
+  if (word === "便宜") return "低估";
+  if (word === "偏贵") return "偏高";
+  if (word === "过贵") return "高估";
+  return word as ValuationTier;
+}
+
+function preliminaryTier(
+  peTtm: number | null,
+  peMrq: number | null,
+  pbMrq: number | null,
+  profitGrowth: number | null,
+): ValuationTier | null {
+  const pe = peTtm ?? peMrq;
+  if (pe === null || pe <= 0) return null;
+  let idx: number;
+  if (profitGrowth !== null && profitGrowth >= 5) {
+    const peg = pe / Math.min(profitGrowth, 40);
+    idx = peg < 1 ? 0 : peg <= 1.8 ? 1 : peg <= 2.8 ? 2 : 3;
+  } else {
+    idx = pe < 15 ? 0 : pe < 30 ? 1 : pe < 50 ? 2 : 3;
+  }
+  if (pbMrq !== null && pbMrq >= 12 && idx < 2) idx = 2;
+  if (pbMrq !== null && pbMrq <= 1.2 && pe <= 15) idx = 0;
+  return TIER_ORDER[idx] ?? null;
+}
+
+function listTier(
+  row: typeof schema.stocks.$inferSelect,
+  analysisTier: ValuationTier | null,
+): {
+  valuationTier: ValuationTier | null;
+  valuationTierSource: "analysis" | "preliminary" | null;
+} {
+  if (analysisTier) {
+    return { valuationTier: analysisTier, valuationTierSource: "analysis" };
+  }
+  if (row.assetType === "fund-etf") {
+    return { valuationTier: "不适用", valuationTierSource: null };
+  }
+  const tier = preliminaryTier(
+    row.valPeTtm,
+    row.valPeMrq,
+    row.valPbMrq,
+    row.valProfitGrowth,
+  );
+  return {
+    valuationTier: tier,
+    valuationTierSource: tier ? "preliminary" : null,
+  };
+}
+
 export const Actions = {
   getHome: defineAction({
     description:
@@ -315,7 +396,7 @@ export const Actions = {
       // Independent reads in parallel; group briefings fetch only the
       // latest row per group (bodies are long and accumulate), and the
       // briefing total is a COUNT instead of loading every briefing.
-      const [rows, members, groupRows, latestGroupBriefingIds, briefings, briefingTotal] =
+      const [rows, members, groupRows, latestGroupBriefingIds, briefings, briefingTotal, analysisRows] =
         await Promise.all([
           db
             .select()
@@ -336,7 +417,25 @@ export const Actions = {
             .orderBy(desc(schema.briefings.id))
             .limit(1),
           db.select({ value: count() }).from(schema.briefings),
+          // Cached analyses, for the valuation tier badge next to each
+          // name in the holdings / watchlist lists.
+          db
+            .select({
+              thscode: schema.analyses.thscode,
+              payload: schema.analyses.payload,
+            })
+            .from(schema.analyses),
         ]);
+      const analysisTierByCode = new Map<string, ValuationTier>();
+      for (const a of analysisRows) {
+        const parsed = analysisPayload.safeParse(JSON.parse(a.payload));
+        if (!parsed.success) continue;
+        const tier =
+          parsed.data.valuationTier ??
+          tierFromText(parsed.data.valuation) ??
+          tierFromText(parsed.data.verdict);
+        if (tier) analysisTierByCode.set(a.thscode, tier);
+      }
       const latestIds = latestGroupBriefingIds
         .map((r) => r.id)
         .filter((id): id is number => id !== null);
@@ -366,6 +465,7 @@ export const Actions = {
         favChangePct: row.favChangePct,
         favUpdatedAt: row.favUpdatedAt?.toISOString() ?? null,
         groupIds: groupIdsByCode.get(row.thscode) ?? [],
+        ...listTier(row, analysisTierByCode.get(row.thscode) ?? null),
       }));
       const byCode = new Map(mapped.map((s) => [s.thscode, s]));
       const groups = groupRows.map((g) => {
@@ -670,7 +770,7 @@ export const Actions = {
 
   refreshPrices: defineAction({
     description:
-      "Starts one background job refreshing latest price and change percent for holdings and watchlist stocks together in batched 同花顺 snapshot calls when stale (or forced). Reuses an already-running price job instead of spawning another. Poll with getJob.",
+      "Starts one background job refreshing latest price, change percent and the batch valuation snapshot (for the list valuation tier badges) for holdings and watchlist stocks together in batched 同花顺 snapshot calls when stale (or forced). Reuses an already-running price job instead of spawning another. Poll with getJob.",
     request: z.object({ force: z.boolean().default(false) }),
     response: z.object({
       status: jobStatus,
@@ -1111,14 +1211,43 @@ export const Actions = {
           target: schema.detailCache.thscode,
           set: { payload: JSON.stringify(payload), fetchedAt: now },
         });
+      // Keep the list-badge inputs current too: valuation snapshot and
+      // the latest profit growth from the financial indicators, so the
+      // preliminary list tier matches the detail page's.
+      let profitGrowth: number | null = null;
+      for (const ability of payload.financial.abilities) {
+        for (const indicator of ability.indicators) {
+          if (
+            (indicator.indexId ===
+              "calculate_parent_holder_net_profit_yoy_growth_ratio" ||
+              indicator.indexId === "net_profit_yoy_growth_ratio") &&
+            indicator.value !== null
+          ) {
+            const value = Number.parseFloat(indicator.value);
+            if (Number.isFinite(value)) profitGrowth = value;
+          }
+        }
+      }
+      const stockUpdate: Partial<typeof schema.stocks.$inferInsert> = {};
       if (payload.snapshot.item) {
+        stockUpdate.favLastPrice = payload.snapshot.item.lastPrice;
+        stockUpdate.favChangePct =
+          payload.snapshot.item.priceChangeRatioPct;
+        stockUpdate.favUpdatedAt = now;
+      }
+      if (payload.valuation.item) {
+        stockUpdate.valPeTtm = payload.valuation.item.peTtm;
+        stockUpdate.valPeMrq = payload.valuation.item.peMrq;
+        stockUpdate.valPbMrq = payload.valuation.item.pbMrq;
+        stockUpdate.valUpdatedAt = now;
+      }
+      if (profitGrowth !== null) {
+        stockUpdate.valProfitGrowth = profitGrowth;
+      }
+      if (Object.keys(stockUpdate).length > 0) {
         await db
           .update(schema.stocks)
-          .set({
-            favLastPrice: payload.snapshot.item.lastPrice,
-            favChangePct: payload.snapshot.item.priceChangeRatioPct,
-            favUpdatedAt: now,
-          })
+          .set(stockUpdate)
           .where(eq(schema.stocks.thscode, payload.thscode));
       }
       await finishJob(ctx, job.id, null);
@@ -1262,7 +1391,12 @@ export const Actions = {
 // the same price columns, so either job's save updates both).
 async function startPriceRefresh(
   ctx: Ctx,
-  rows: { thscode: string; assetType: string; favUpdatedAt: Date | null }[],
+  rows: {
+    thscode: string;
+    assetType: string;
+    favUpdatedAt: Date | null;
+    valUpdatedAt: Date | null;
+  }[],
   force: boolean,
   kind: "favorites" | "holdings",
   saveAction: string,
@@ -1279,7 +1413,12 @@ async function startPriceRefresh(
   const allFresh = rows.every(
     (row) =>
       row.favUpdatedAt &&
-      Date.now() - row.favUpdatedAt.getTime() < FAVORITE_FRESH_MS,
+      Date.now() - row.favUpdatedAt.getTime() < FAVORITE_FRESH_MS &&
+      // The valuation snapshot rides this job; a missing/stale one
+      // (e.g. first open after the tier badges shipped) also refreshes.
+      (row.assetType === "fund-etf" ||
+        (row.valUpdatedAt &&
+          Date.now() - row.valUpdatedAt.getTime() < VALUATION_FRESH_MS)),
   );
   if (allFresh && !force) {
     return { status: "done", jobId: null, skipped: true, error: null };
@@ -1324,12 +1463,20 @@ async function savePrices(
   const payload = z
     .object({
       error: z.string().nullable().optional(),
+      // False when the batched valuation call itself failed: keep the
+      // previously stored PE/PB instead of blanking the tier badges.
+      valuationOk: z.boolean().optional().default(false),
       items: z
         .array(
           z.object({
             thscode: z.string(),
             lastPrice: num,
             changePct: num,
+            // Batch valuation snapshot riding the same job; absent on
+            // payloads from older task scripts.
+            peTtm: num.optional().default(null),
+            peMrq: num.optional().default(null),
+            pbMrq: num.optional().default(null),
           }),
         )
         .optional(),
@@ -1347,6 +1494,17 @@ async function savePrices(
         favLastPrice: item.lastPrice,
         favChangePct: item.changePct,
         favUpdatedAt: now,
+        ...(payload.valuationOk
+          ? {
+              valPeTtm: item.peTtm,
+              valPeMrq: item.peMrq,
+              valPbMrq: item.pbMrq,
+              // Stamped even when the valuation call returned nothing
+              // for this stock, so a missing PE does not retrigger a
+              // refresh on every open.
+              valUpdatedAt: now,
+            }
+          : {}),
       })
       .where(eq(schema.stocks.thscode, item.thscode));
   }
@@ -1689,13 +1847,35 @@ try:
     shares = [i["thscode"] for i in ITEMS if i["assetType"] != "fund-etf"]
     etfs = [i["thscode"] for i in ITEMS if i["assetType"] == "fund-etf"]
     items = []
+    # One batched valuation call for every A-share, feeding the
+    # preliminary tier badges in the lists. Its failure must not block
+    # the price save, so it is best-effort with a flag.
+    vals = {}
+    valuation_ok = False
+    if shares:
+        try:
+            vdata = call("/api/a-share/valuations/snapshot?thscodes=%s" % ",".join(shares))
+            for it in (vdata.get("item") or []):
+                vals[it.get("thscode")] = {
+                    "peTtm": it.get("pe_ttm"),
+                    "peMrq": it.get("pe_mrq"),
+                    "pbMrq": it.get("pb_mrq"),
+                }
+            valuation_ok = True
+        except Exception:
+            valuation_ok = False
     if shares:
         data = call("/api/a-share/prices/snapshot?thscodes=%s" % ",".join(shares))
-        items += [{
-            "thscode": it.get("thscode"),
-            "lastPrice": it.get("last_price"),
-            "changePct": it.get("price_change_ratio_pct"),
-        } for it in (data.get("item") or [])]
+        for it in (data.get("item") or []):
+            v = vals.get(it.get("thscode")) or {}
+            items.append({
+                "thscode": it.get("thscode"),
+                "lastPrice": it.get("last_price"),
+                "changePct": it.get("price_change_ratio_pct"),
+                "peTtm": v.get("peTtm"),
+                "peMrq": v.get("peMrq"),
+                "pbMrq": v.get("pbMrq"),
+            })
     if etfs:
         data = call("/api/fund/market/snapshot?thscode=%s" % ",".join(etfs))
         items += [{
@@ -1703,7 +1883,7 @@ try:
             "lastPrice": it.get("last_price"),
             "changePct": it.get("price_change_ratio_pct"),
         } for it in (data.get("item") or [])]
-    save({"error": None, "items": items})
+    save({"error": None, "valuationOk": valuation_ok, "items": items})
 except Exception as e:
     save({"error": str(e), "items": []})
 print("saved", OUT)
