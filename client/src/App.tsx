@@ -2283,6 +2283,35 @@ function StockList(props: {
   );
 }
 
+// Detail page tabs: the data outgrew one scrolling page, so it is grouped
+// like the home tabs — 概览 / 分析 / 板块同行 / 公司. The chosen tab is
+// remembered per stock for the session; switching never leaves the page
+// or resets the open stock.
+type DetailTab = "overview" | "analysis" | "sector" | "company";
+const DETAIL_TABS: { key: DetailTab; label: string }[] = [
+  { key: "overview", label: "概览" },
+  { key: "analysis", label: "分析" },
+  { key: "sector", label: "板块同行" },
+  { key: "company", label: "公司" },
+];
+
+function loadDetailTab(thscode: string): DetailTab {
+  try {
+    const saved = sessionStorage.getItem(`ge-gu-detail-tab:${thscode}`);
+    if (
+      saved === "overview" ||
+      saved === "analysis" ||
+      saved === "sector" ||
+      saved === "company"
+    ) {
+      return saved;
+    }
+  } catch {
+    // Storage unavailable: default to overview.
+  }
+  return "overview";
+}
+
 function DetailView(props: {
   refStock: StockRef;
   detail: Detail | undefined;
@@ -2307,7 +2336,28 @@ function DetailView(props: {
 }) {
   const { refStock, detail } = props;
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [detailTab, setDetailTab] = useState<DetailTab>(() =>
+    loadDetailTab(refStock.thscode),
+  );
+  useEffect(() => {
+    setDetailTab(loadDetailTab(refStock.thscode));
+    setPickerOpen(false);
+  }, [refStock.thscode]);
+  function switchDetailTab(tab: DetailTab) {
+    setDetailTab(tab);
+    try {
+      sessionStorage.setItem(`ge-gu-detail-tab:${refStock.thscode}`, tab);
+    } catch {
+      // In-memory state still switches the tab.
+    }
+  }
   const snap = detail?.snapshot.item ?? null;
+  const headerJudgment =
+    detail && refStock.assetType !== "fund-etf"
+      ? props.analysis
+        ? judgmentFromAnalysis(props.analysis)
+        : preliminaryJudgment(detail)
+      : null;
   return (
     <section className="pt-5">
       <div className="flex items-start justify-between gap-3">
@@ -2370,6 +2420,34 @@ function DetailView(props: {
           </button>
         </div>
       </div>
+
+      {(snap || headerJudgment) && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 pt-3">
+          {snap && (
+            <span
+              className="num text-3xl font-bold leading-none"
+              style={{ color: changeColor(snap.priceChangeRatioPct) }}
+            >
+              {fmtPrice(snap.lastPrice)}
+              <span className="pl-2 text-base font-medium">
+                {fmtSigned(snap.priceChange)} {fmtPct(snap.priceChangeRatioPct)}
+              </span>
+            </span>
+          )}
+          {headerJudgment && <TierBadge tier={headerJudgment.tier} />}
+          {props.analysis?.hasRisk && props.analysis.risks.length > 0 && (
+            <button
+              type="button"
+              aria-label="查看风险分析"
+              onClick={() => switchDetailTab("analysis")}
+              className="rounded-full px-2.5 py-1 text-xs font-bold"
+              style={{ color: "var(--risk)", backgroundColor: "var(--risk-bg)" }}
+            >
+              有风险点
+            </button>
+          )}
+        </div>
+      )}
 
       {pickerOpen && (
         <GroupPicker
@@ -2439,6 +2517,22 @@ function DetailView(props: {
             {detail.fromCache ? "，点「刷新」重新取数" : ""}
           </p>
 
+          <nav
+            aria-label="个股详情分组切换"
+            className="mt-4 flex flex-wrap gap-2"
+          >
+            {DETAIL_TABS.map((tab) => (
+              <TabButton
+                key={tab.key}
+                label={tab.label}
+                active={detailTab === tab.key}
+                onClick={() => switchDetailTab(tab.key)}
+              />
+            ))}
+          </nav>
+
+          {detailTab === "overview" && (
+          <>
           {/* 行情快照 */}
           <div className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
             {detail.snapshot.error ? (
@@ -2480,13 +2574,28 @@ function DetailView(props: {
             />
           </div>
 
+          <VerdictCard
+            analysis={props.analysis}
+            loading={props.analysisLoading}
+            error={props.analysisError}
+            onRefresh={props.onRefreshAnalysis}
+            onOpenAnalysis={() => switchDetailTab("analysis")}
+          />
+          </>
+          )}
+
+          {detailTab === "analysis" && (
           <AnalysisSection
             analysis={props.analysis}
             loading={props.analysisLoading}
             error={props.analysisError}
             onRefresh={props.onRefreshAnalysis}
+            hideVerdict
           />
+          )}
 
+          {detailTab === "overview" && (
+          <>
           {/* 近一年走势 */}
           <Section title="近一年走势" subtitle="日 K · 前复权收盘价">
             {detail.history.error ? (
@@ -2551,14 +2660,22 @@ function DetailView(props: {
             />
           </Section>
 
+          </>
+          )}
+
           {/* 板块同行 / 股东户数 / 主营业务（来自 Muse 分析的 profile） */}
+          {(detailTab === "sector" || detailTab === "company") && (
           <ProfileSections
+            part={detailTab}
             refStock={refStock}
             detail={detail}
             analysis={props.analysis}
             analysisLoading={props.analysisLoading}
           />
+          )}
 
+          {detailTab === "company" && (
+          <>
           {/* 财务指标 */}
           <Section
             title="财务指标"
@@ -2585,6 +2702,8 @@ function DetailView(props: {
               }
             />
           </Section>
+          </>
+          )}
         </>
       )}
     </section>
@@ -2676,8 +2795,14 @@ function indicatorValue(detail: Detail, ids: string[]): number | null {
 
 const TIER_ORDER: ValuationTier[] = ["低估", "合理", "偏高", "高估"];
 
-// Preliminary tier from absolute PE/PB matched against earnings growth,
-// shown only until a Muse analysis exists.
+// Preliminary tier before a Muse analysis exists. Calibrated standard
+// (equity_research skill): PEG bands widened for A-shares — <1 低估倾向,
+// 1-1.8 合理, 1.8-2.8 偏高, >2.8 高估. The old 0.8-1.2 "fair" band
+// labeled most A-shares 高估. This preliminary read has no sector
+// median, so it is labeled as such; the analysis (trading comps first)
+// replaces it. Negative/unsustainable growth never forces a PEG or an
+// automatic tier bump — it falls back to PE/PB absolute levels and says
+// the sector comparison is still missing.
 function preliminaryJudgment(detail: Detail): TierJudgment | null {
   const item = detail.valuation.item;
   if (!item) return null;
@@ -2702,26 +2827,31 @@ function preliminaryJudgment(detail: Detail): TierJudgment | null {
   if (pe === null || pe <= 0) {
     return {
       tier: null,
-      basis: `${facts.join("、") || "估值数据不全"}。净利润为负或 PE 不适用，单看 PE/PB 无法判断贵贱。`,
+      basis: `${facts.join("、") || "估值数据不全"}。净利润为负或 PE 不适用，要结合 PB/PS 与板块中位数判断，初步档位暂无法给出。`,
       source: "preliminary",
     };
   }
   let idx: number;
   let method: string;
   if (profitGrowth !== null && profitGrowth >= 5) {
-    const peg = pe / profitGrowth;
-    idx = peg < 0.7 ? 0 : peg <= 1.3 ? 1 : peg <= 2 ? 2 : 3;
-    method = `PEG 约 ${peg.toFixed(2)}`;
+    // Cap the growth fed into PEG: one-off spikes are not sustainable
+    // growth and would make any PE look cheap.
+    const sustainable = Math.min(profitGrowth, 40);
+    const peg = pe / sustainable;
+    idx = peg < 1 ? 0 : peg <= 1.8 ? 1 : peg <= 2.8 ? 2 : 3;
+    method = `PEG 约 ${peg.toFixed(2)}（A 股分档：<1 低估、1–1.8 合理、1.8–2.8 偏高、>2.8 高估${profitGrowth > 40 ? "；增速异常高，已按 40% 可持续增速打折" : ""}）`;
   } else {
-    idx = pe < 12 ? 0 : pe < 25 ? 1 : pe < 40 ? 2 : 3;
-    if (profitGrowth !== null && profitGrowth < 0) idx = Math.min(3, idx + 1);
-    method = "按 PE 绝对水平与增速匹配";
+    idx = pe < 15 ? 0 : pe < 30 ? 1 : pe < 50 ? 2 : 3;
+    method =
+      profitGrowth !== null && profitGrowth < 0
+        ? "增速为负不硬算 PEG，按 PE/PB 绝对水平初步看，缺板块对比"
+        : "增速较低或缺失，按 PE 绝对水平初步看，缺板块对比";
   }
-  if (pb !== null && pb >= 10 && idx < 2) idx = 2;
+  if (pb !== null && pb >= 12 && idx < 2) idx = 2;
   if (pb !== null && pb <= 1.2 && pe <= 15) idx = 0;
   return {
     tier: TIER_ORDER[idx] ?? null,
-    basis: `${facts.join("、")}，${method}初步判断为${TIER_ORDER[idx] ?? ""}。`,
+    basis: `${facts.join("、")}，${method}，初步判断为${TIER_ORDER[idx] ?? ""}。`,
     source: "preliminary",
   };
 }
@@ -2750,7 +2880,11 @@ function ValuationTierBanner(props: {
         <p className="text-sm leading-relaxed">{judgment.basis}</p>
         <p className="pt-1 text-xs text-[var(--dim)]">
           {judgment.source === "analysis"
-            ? "Muse 分析判断，与上方分析的估值合理性一致"
+            ? props.analysis && props.analysis.valuationStandard < 2
+              ? props.analysisLoading
+                ? "上一版分析（旧估值标准，偏严），正在按校准标准重新生成…"
+                : "上一版分析（旧估值标准，偏严），点重新分析可按校准标准更新"
+              : "Muse 分析判断（板块可比为主、PEG 校准），与分析标签的估值合理性一致"
             : props.analysisLoading
               ? "初步判断 · Muse 分析生成中，完成后以分析档位为准"
               : "初步判断 · 尚未生成 Muse 分析，生成后以分析档位为准"}
@@ -2874,7 +3008,7 @@ function FairValueBlock(props: {
         </p>
       )}
       <p className="pt-2 text-xs leading-relaxed text-[var(--dim)]">
-        Muse 按盈利增速、ROE 与板块水平推导的估计区间，不是目标价承诺。所用行情、估值与财报数据由同花顺金融数据
+        Muse 以板块可比为主、PEG 校准推导的估计区间，不是目标价承诺。所用行情、估值与财报数据由同花顺金融数据
         API 提供
         {props.analysis?.dataTime
           ? `（行情数据时间 ${props.analysis.dataTime}）`
@@ -2900,6 +3034,7 @@ function ProfileSourceLine(props: { source: string; asOf: string }) {
 }
 
 function ProfileSections(props: {
+  part: "sector" | "company";
   refStock: StockRef;
   detail: Detail;
   analysis: Analysis | null;
@@ -2909,7 +3044,17 @@ function ProfileSections(props: {
   const isEtf = props.refStock.assetType === "fund-etf";
   if (!profile) {
     return (
-      <Section title={isEtf ? "跟踪指数与成分方向" : "板块 · 股东 · 主营业务"}>
+      <Section
+        title={
+          props.part === "sector"
+            ? isEtf
+              ? "跟踪指数与成分方向"
+              : "所属板块与同行对比"
+            : isEtf
+              ? "成分方向与持有人户数"
+              : "主营业务与股东户数"
+        }
+      >
         <p className="text-sm leading-relaxed text-[var(--dim)]">
           {props.analysisLoading
             ? "Muse 正在查所属板块与同行对比、股东户数和营收构成，通常需要一两分钟…"
@@ -2924,6 +3069,7 @@ function ProfileSections(props: {
   const selfItem = props.detail.valuation.item;
   return (
     <>
+      {props.part === "sector" && (
       <Section
         title={isEtf ? "跟踪指数与成分方向" : "所属板块与同行对比"}
         subtitle={sector?.industry || undefined}
@@ -3034,6 +3180,64 @@ function ProfileSections(props: {
         )}
       </Section>
 
+      )}
+      {props.part === "company" && (
+      <>
+      <Section
+        title={isEtf ? "成分方向" : "主营业务与营收构成"}
+        subtitle={business?.period || undefined}
+      >
+        {!business || (!business.summary && business.unavailableReason) ? (
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
+            营收构成查不到{business?.unavailableReason ? `：${business.unavailableReason}` : "。"}
+          </p>
+        ) : (
+          <>
+            {business.summary && (
+              <p className="text-base leading-relaxed">{business.summary}</p>
+            )}
+            {business.revenueMix.length > 0 && (
+              <ul className="pt-4" aria-label="收入构成">
+                {business.revenueMix.map((item) => (
+                  <li key={item.name} className="py-1.5">
+                    <div className="flex items-baseline justify-between gap-3 text-sm">
+                      <span>{item.name}</span>
+                      <span className="num shrink-0 font-medium">
+                        {item.sharePct !== null
+                          ? `${item.sharePct.toFixed(1)}%`
+                          : "--"}
+                        {item.revenueText ? (
+                          <span className="pl-2 font-normal text-[var(--dim)]">
+                            {item.revenueText}
+                          </span>
+                        ) : null}
+                      </span>
+                    </div>
+                    {item.sharePct !== null && (
+                      <div className="mt-1.5 h-2.5 overflow-hidden rounded-full bg-[var(--surface-alt)]">
+                        <div
+                          className="h-full rounded-full"
+                          style={{
+                            width: `${Math.max(0, Math.min(100, item.sharePct))}%`,
+                            backgroundColor: "var(--accent)",
+                            opacity: 0.75,
+                          }}
+                        />
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {business.unavailableReason && (
+              <p className="pt-3 text-sm leading-relaxed text-[var(--dim)]">
+                {business.unavailableReason}
+              </p>
+            )}
+            <ProfileSourceLine source={business.source} asOf={business.asOf} />
+          </>
+        )}
+      </Section>
       <Section
         title={isEtf ? "持有人户数" : "股东户数"}
         subtitle={holders?.period || undefined}
@@ -3101,61 +3305,8 @@ function ProfileSections(props: {
         )}
       </Section>
 
-      <Section
-        title={isEtf ? "成分方向" : "主营业务与营收构成"}
-        subtitle={business?.period || undefined}
-      >
-        {!business || (!business.summary && business.unavailableReason) ? (
-          <p className="text-sm leading-relaxed text-[var(--dim)]">
-            营收构成查不到{business?.unavailableReason ? `：${business.unavailableReason}` : "。"}
-          </p>
-        ) : (
-          <>
-            {business.summary && (
-              <p className="text-base leading-relaxed">{business.summary}</p>
-            )}
-            {business.revenueMix.length > 0 && (
-              <ul className="pt-4" aria-label="收入构成">
-                {business.revenueMix.map((item) => (
-                  <li key={item.name} className="py-1.5">
-                    <div className="flex items-baseline justify-between gap-3 text-sm">
-                      <span>{item.name}</span>
-                      <span className="num shrink-0 font-medium">
-                        {item.sharePct !== null
-                          ? `${item.sharePct.toFixed(1)}%`
-                          : "--"}
-                        {item.revenueText ? (
-                          <span className="pl-2 font-normal text-[var(--dim)]">
-                            {item.revenueText}
-                          </span>
-                        ) : null}
-                      </span>
-                    </div>
-                    {item.sharePct !== null && (
-                      <div className="mt-1.5 h-2.5 overflow-hidden rounded-full bg-[var(--surface-alt)]">
-                        <div
-                          className="h-full rounded-full"
-                          style={{
-                            width: `${Math.max(0, Math.min(100, item.sharePct))}%`,
-                            backgroundColor: "var(--accent)",
-                            opacity: 0.75,
-                          }}
-                        />
-                      </div>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            )}
-            {business.unavailableReason && (
-              <p className="pt-3 text-sm leading-relaxed text-[var(--dim)]">
-                {business.unavailableReason}
-              </p>
-            )}
-            <ProfileSourceLine source={business.source} asOf={business.asOf} />
-          </>
-        )}
-      </Section>
+      </>
+      )}
     </>
   );
 }
@@ -3166,11 +3317,97 @@ function fmtHolderCount(value: number | null | undefined): string {
   return `${Math.round(value)} 户`;
 }
 
+// One-line conclusion on the overview tab; the full text lives on the
+// analysis tab so the overview stays scannable.
+function VerdictCard(props: {
+  analysis: Analysis | null;
+  loading: boolean;
+  error: string | null;
+  onRefresh: () => void;
+  onOpenAnalysis: () => void;
+}) {
+  const a = props.analysis;
+  return (
+    <section className="mt-6 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex items-baseline justify-between gap-3">
+        <h2 className="text-lg font-semibold">一句话结论</h2>
+        <button
+          type="button"
+          aria-label="查看完整分析"
+          onClick={props.onOpenAnalysis}
+          className="shrink-0 text-sm text-[var(--dim)] underline underline-offset-4"
+        >
+          完整分析 →
+        </button>
+      </div>
+      {a ? (
+        <>
+          <p className="pt-3 text-base font-medium leading-relaxed">{a.verdict}</p>
+          {a.hasRisk && a.risks.length > 0 && (
+            <button
+              type="button"
+              aria-label="查看风险点"
+              onClick={props.onOpenAnalysis}
+              className="mt-3 rounded-full px-3 py-1.5 text-sm font-bold"
+              style={{ color: "var(--risk)", backgroundColor: "var(--risk-bg)" }}
+            >
+              有 {a.risks.length} 条风险点，点开分析查看
+            </button>
+          )}
+          {a.valuationStandard < 2 && (
+            <p className="flex items-center gap-2 pt-3 text-sm text-[var(--dim)]">
+              {props.loading && <Spinner label="分析生成中" />}
+              {props.loading
+                ? "这是旧估值标准的上一版，正在按校准标准重新生成…"
+                : "这是旧估值标准的上一版，重新分析后按校准标准更新。"}
+            </p>
+          )}
+        </>
+      ) : props.loading ? (
+        <p
+          role="status"
+          className="flex items-center gap-2 pt-3 text-sm leading-relaxed text-[var(--dim)]"
+        >
+          <Spinner label="分析生成中" />
+          Muse 分析生成中：大新闻、估值、板块同行和风险，通常需要几分钟…
+        </p>
+      ) : props.error ? (
+        <div className="pt-3">
+          <p role="alert" className="text-sm text-[var(--up)]">
+            分析生成失败：{props.error}
+          </p>
+          <button
+            type="button"
+            aria-label="重试生成分析"
+            onClick={props.onRefresh}
+            className="mt-3 rounded-xl bg-[var(--accent)] px-5 py-2 text-sm font-medium text-[var(--on-accent)]"
+          >
+            重试
+          </button>
+        </div>
+      ) : (
+        <div className="pt-3">
+          <p className="text-sm text-[var(--dim)]">还没有 Muse 分析。</p>
+          <button
+            type="button"
+            aria-label="生成分析"
+            onClick={props.onRefresh}
+            className="mt-3 rounded-xl bg-[var(--accent)] px-5 py-2 text-sm font-medium text-[var(--on-accent)]"
+          >
+            生成分析
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function AnalysisSection(props: {
   analysis: Analysis | null;
   loading: boolean;
   error: string | null;
   onRefresh: () => void;
+  hideVerdict?: boolean;
 }) {
   const a = props.analysis;
   const blocks: [string, string][] = a
@@ -3272,7 +3509,9 @@ function AnalysisSection(props: {
       )}
       {a && (
         <>
-          <p className="pt-3 text-base font-medium leading-relaxed">{a.verdict}</p>
+          {!props.hideVerdict && (
+            <p className="pt-3 text-base font-medium leading-relaxed">{a.verdict}</p>
+          )}
           {blocks.map(([title, text]) => {
             if (title === "风险分析" && showRisk) {
               return (
@@ -3349,7 +3588,11 @@ function AnalysisSection(props: {
           <p className="pt-4 text-xs leading-relaxed text-[var(--dim)]">
             分析生成于 {fmtDateTime(a.generatedAt)}
             {a.dataTime ? ` · 行情数据时间 ${a.dataTime}` : ""}，基于同花顺金融数据
-            API 的行情、估值、财报与新闻，板块/股东/营收构成另注公开来源。仅供参考，不构成投资建议。
+            API 的行情、估值、财报与新闻，板块/股东/营收构成另注公开来源。
+            {a.valuationStandard >= 2
+              ? "估值按板块可比为主、PEG 校准的口径判断。"
+              : "本版为旧估值标准，打开时会自动按校准标准重新生成。"}
+            仅供参考，不构成投资建议。
           </p>
         </>
       )}
