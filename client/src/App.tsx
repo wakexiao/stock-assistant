@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -107,6 +107,115 @@ function Spinner({ label }: { label: string }) {
       aria-label={label}
       className="inline-block h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent align-[-2px] motion-reduce:animate-none"
     />
+  );
+}
+
+// ---- scroll-safe taps for stock list rows ----
+// Scrolling the holdings / watchlist / recent / search lists sometimes
+// ended in a stray click that opened the detail page: a small drag that
+// stayed under the browser's own slop, or a tap meant to stop momentum
+// scrolling landing on a row. TapButton only fires for a genuine
+// in-place tap: the finger must stay within TAP_MOVE_THRESHOLD_PX of
+// where it landed, the page must not have scrolled between press and
+// release, and a touch that begins while the page is still scrolling
+// (tap-to-stop) never counts. Keyboard activation (click detail 0)
+// always passes, so accessibility and normal tap sensitivity are
+// untouched.
+const TAP_MOVE_THRESHOLD_PX = 10;
+const TAP_SCROLL_WINDOW_MS = 200;
+let lastScrollAt = 0;
+let scrollTrackerInstalled = false;
+
+function ensureScrollTracker() {
+  if (scrollTrackerInstalled || typeof window === "undefined") return;
+  scrollTrackerInstalled = true;
+  // Capture so inner scroll containers (the search results list) count
+  // as scrolling too, not just the page itself.
+  window.addEventListener(
+    "scroll",
+    () => {
+      lastScrollAt = Date.now();
+    },
+    { passive: true, capture: true },
+  );
+}
+
+function TapButton(props: {
+  ariaLabel: string;
+  className?: string;
+  style?: CSSProperties;
+  disabled?: boolean;
+  onTap: () => void;
+  children: ReactNode;
+}) {
+  const pressRef = useRef<{
+    x: number;
+    y: number;
+    scrollY: number;
+    duringScroll: boolean;
+    cancelled: boolean;
+  } | null>(null);
+  useEffect(ensureScrollTracker, []);
+  return (
+    <button
+      type="button"
+      aria-label={props.ariaLabel}
+      disabled={props.disabled}
+      style={props.style}
+      // pan-y: vertical drags belong to the scroller, so the browser
+      // cancels the press instead of delivering it as a tap.
+      className={`touch-pan-y select-none ${props.className ?? ""}`}
+      onPointerDown={(event: PointerEvent<HTMLButtonElement>) => {
+        if (event.pointerType === "mouse" && event.button !== 0) return;
+        pressRef.current = {
+          x: event.clientX,
+          y: event.clientY,
+          scrollY: window.scrollY,
+          duringScroll:
+            event.pointerType !== "mouse" &&
+            Date.now() - lastScrollAt < TAP_SCROLL_WINDOW_MS,
+          cancelled: false,
+        };
+      }}
+      onPointerMove={(event: PointerEvent<HTMLButtonElement>) => {
+        const press = pressRef.current;
+        if (
+          press &&
+          Math.hypot(event.clientX - press.x, event.clientY - press.y) >
+            TAP_MOVE_THRESHOLD_PX
+        ) {
+          press.cancelled = true;
+        }
+      }}
+      onPointerCancel={() => {
+        if (pressRef.current) pressRef.current.cancelled = true;
+      }}
+      onClick={(event: MouseEvent<HTMLButtonElement>) => {
+        if (event.detail === 0) {
+          // Keyboard / assistive activation: never a scroll accident.
+          pressRef.current = null;
+          props.onTap();
+          return;
+        }
+        const press = pressRef.current;
+        pressRef.current = null;
+        if (!press) {
+          props.onTap();
+          return;
+        }
+        if (press.cancelled || press.duringScroll) return;
+        if (
+          Math.hypot(event.clientX - press.x, event.clientY - press.y) >
+          TAP_MOVE_THRESHOLD_PX
+        ) {
+          return;
+        }
+        if (Math.abs(window.scrollY - press.scrollY) > 4) return;
+        props.onTap();
+      }}
+    >
+      {props.children}
+    </button>
   );
 }
 
@@ -1140,10 +1249,9 @@ export function App() {
             <ul className="mt-2 max-h-[55vh] divide-y divide-[var(--border)] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]">
               {searchItems.map((item) => (
                 <li key={item.thscode} className="flex items-center gap-1 pr-2">
-                  <button
-                    type="button"
-                    aria-label={`查看 ${item.name} ${item.thscode}`}
-                    onClick={() => openStock(item)}
+                  <TapButton
+                    ariaLabel={`查看 ${item.name} ${item.thscode}`}
+                    onTap={() => openStock(item)}
                     className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left"
                   >
                     <span className="min-w-0">
@@ -1159,11 +1267,10 @@ export function App() {
                     <span className="shrink-0 text-sm text-[var(--dim)]">
                       {exchangeName(item.exchange)}
                     </span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`选择自选组 ${item.name}`}
-                    onClick={() =>
+                  </TapButton>
+                  <TapButton
+                    ariaLabel={`选择自选组 ${item.name}`}
+                    onTap={() =>
                       setPickerFor(
                         pickerFor?.thscode === item.thscode ? null : item,
                       )
@@ -1178,11 +1285,10 @@ export function App() {
                     {(memberGroupIds.get(item.thscode)?.size ?? 0) > 0
                       ? "已自选"
                       : "＋自选"}
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`${holdingCodes.has(item.thscode) ? "移出持仓" : "加入持仓"} ${item.name}`}
-                    onClick={() => toggleHolding.mutate(item)}
+                  </TapButton>
+                  <TapButton
+                    ariaLabel={`${holdingCodes.has(item.thscode) ? "移出持仓" : "加入持仓"} ${item.name}`}
+                    onTap={() => toggleHolding.mutate(item)}
                     className="shrink-0 rounded-full border border-[var(--border)] px-3 py-1 text-xs"
                     style={{
                       color: holdingCodes.has(item.thscode)
@@ -1197,7 +1303,7 @@ export function App() {
                     ) : (
                       "＋持仓"
                     )}
-                  </button>
+                  </TapButton>
                 </li>
               ))}
             </ul>
@@ -1886,10 +1992,9 @@ function GroupPanel(props: {
           <ul className="mt-3 divide-y divide-[var(--border)] rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
             {group.stocks.map((stock, index) => (
               <li key={stock.thscode} className="flex items-center gap-1 pr-2">
-                <button
-                  type="button"
-                  aria-label={`查看 ${stock.name} ${stock.thscode} 的分析${stock.valuationTier ? `，估值${stock.valuationTier}` : ""}`}
-                  onClick={() => {
+                <TapButton
+                  ariaLabel={`查看 ${stock.name} ${stock.thscode} 的分析${stock.valuationTier ? `，估值${stock.valuationTier}` : ""}`}
+                  onTap={() => {
                     if (!sorting) props.onOpen(toRef(stock));
                   }}
                   className="flex min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
@@ -1917,49 +2022,45 @@ function GroupPanel(props: {
                       {fmtPct(stock.favChangePct)}
                     </span>
                   </span>
-                </button>
+                </TapButton>
                 {sorting ? (
                   <span className="flex shrink-0 gap-1">
-                    <button
-                      type="button"
-                      aria-label={`在自选组 ${group.name} 中上移 ${stock.name}`}
+                    <TapButton
+                      ariaLabel={`在自选组 ${group.name} 中上移 ${stock.name}`}
                       disabled={index === 0}
-                      onClick={() => props.onMoveMember(stock, -1)}
+                      onTap={() => props.onMoveMember(stock, -1)}
                       className="rounded-full border border-[var(--border)] px-3 py-2 text-sm disabled:opacity-35"
                     >
                       ↑
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`在自选组 ${group.name} 中下移 ${stock.name}`}
+                    </TapButton>
+                    <TapButton
+                      ariaLabel={`在自选组 ${group.name} 中下移 ${stock.name}`}
                       disabled={index === group.stocks.length - 1}
-                      onClick={() => props.onMoveMember(stock, 1)}
+                      onTap={() => props.onMoveMember(stock, 1)}
                       className="rounded-full border border-[var(--border)] px-3 py-2 text-sm disabled:opacity-35"
                     >
                       ↓
-                    </button>
+                    </TapButton>
                   </span>
                 ) : confirmRemove === stock.thscode ? (
-                  <button
-                    type="button"
-                    aria-label={`确认把 ${stock.name} 移出自选组 ${group.name}`}
-                    onClick={() => {
+                  <TapButton
+                    ariaLabel={`确认把 ${stock.name} 移出自选组 ${group.name}`}
+                    onTap={() => {
                       setConfirmRemove(null);
                       props.onRemoveMember(stock);
                     }}
                     className="shrink-0 rounded-full bg-[var(--accent)] px-3 py-1 text-xs text-[var(--on-accent)]"
                   >
                     确认移出
-                  </button>
+                  </TapButton>
                 ) : (
-                  <button
-                    type="button"
-                    aria-label={`把 ${stock.name} 移出自选组 ${group.name}`}
-                    onClick={() => setConfirmRemove(stock.thscode)}
+                  <TapButton
+                    ariaLabel={`把 ${stock.name} 移出自选组 ${group.name}`}
+                    onTap={() => setConfirmRemove(stock.thscode)}
                     className="shrink-0 px-2 py-2 text-base leading-none text-[var(--dim)]"
                   >
                     ✕
-                  </button>
+                  </TapButton>
                 )}
               </li>
             ))}
@@ -2046,10 +2147,9 @@ function HoldingsSection(props: {
         <ul className="mt-3 divide-y divide-[var(--border)] rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
           {props.holdings.map((stock) => (
             <li key={stock.thscode} className="flex items-center gap-1 pr-2">
-              <button
-                type="button"
-                aria-label={`查看持仓 ${stock.name} ${stock.thscode} 的分析${stock.valuationTier ? `，估值${stock.valuationTier}` : ""}`}
-                onClick={() => props.onOpen(toRef(stock))}
+              <TapButton
+                ariaLabel={`查看持仓 ${stock.name} ${stock.thscode} 的分析${stock.valuationTier ? `，估值${stock.valuationTier}` : ""}`}
+                onTap={() => props.onOpen(toRef(stock))}
                 className="flex min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
               >
                 <span className="min-w-0">
@@ -2075,28 +2175,26 @@ function HoldingsSection(props: {
                     {fmtPct(stock.favChangePct)}
                   </span>
                 </span>
-              </button>
+              </TapButton>
               {confirmRemove === stock.thscode ? (
-                <button
-                  type="button"
-                  aria-label={`确认移出持仓 ${stock.name}`}
-                  onClick={() => {
+                <TapButton
+                  ariaLabel={`确认移出持仓 ${stock.name}`}
+                  onTap={() => {
                     setConfirmRemove(null);
                     props.onRemove(stock);
                   }}
                   className="shrink-0 rounded-full bg-[var(--accent)] px-3 py-1 text-xs text-[var(--on-accent)]"
                 >
                   确认移出
-                </button>
+                </TapButton>
               ) : (
-                <button
-                  type="button"
-                  aria-label={`移出持仓 ${stock.name}`}
-                  onClick={() => setConfirmRemove(stock.thscode)}
+                <TapButton
+                  ariaLabel={`移出持仓 ${stock.name}`}
+                  onTap={() => setConfirmRemove(stock.thscode)}
                   className="shrink-0 px-2 py-2 text-base leading-none text-[var(--dim)]"
                 >
                   ✕
-                </button>
+                </TapButton>
               )}
             </li>
           ))}
@@ -2240,10 +2338,9 @@ function StockList(props: {
             const inWatchlist = stock.groupIds.length > 0;
             return (
               <li key={stock.thscode} className="flex items-center gap-1 pr-2">
-                <button
-                  type="button"
-                  aria-label={`查看 ${stock.name} ${stock.thscode}`}
-                  onClick={() => props.onOpen(toRef(stock))}
+                <TapButton
+                  ariaLabel={`查看 ${stock.name} ${stock.thscode}`}
+                  onTap={() => props.onOpen(toRef(stock))}
                   className="flex min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
                 >
                   <span className="min-w-0">
@@ -2270,18 +2367,17 @@ function StockList(props: {
                       </span>
                     </span>
                   )}
-                </button>
-                <button
-                  type="button"
-                  aria-label={`选择自选组 ${stock.name}`}
-                  onClick={() => props.onPickGroup(stock)}
+                </TapButton>
+                <TapButton
+                  ariaLabel={`选择自选组 ${stock.name}`}
+                  onTap={() => props.onPickGroup(stock)}
                   className="shrink-0 rounded-full border border-[var(--border)] px-3 py-1 text-xs"
                   style={{
                     color: inWatchlist ? "var(--gold)" : "var(--dim)",
                   }}
                 >
                   {inWatchlist ? "已自选" : "＋自选"}
-                </button>
+                </TapButton>
               </li>
             );
           })}
