@@ -3890,7 +3890,9 @@ function ValuationTierBanner(props: {
 
 // ---- 稳健推荐与依据 (conservative recommendation + basis) ----
 // Graded server-side from real technical indicators (MACD / Bollinger
-// reclaim / 神奇九转 / volume / MAs from forward-adjusted daily bars),
+// reclaim / 神奇九转 / volume / turnover rate / OBV / ATR / MAs from
+// forward-adjusted daily bars; OBV 上升 and ATR 收缩 are backtest-
+// validated bonus items only, never grading conditions),
 // the last 5 days of notices, sector-board strength and the valuation
 // tier above. 可分批关注 requires all five conditions; anything less
 // is 等待确认/观望 with the missing conditions and trigger prices, and
@@ -3926,7 +3928,7 @@ function RecommendationSection(props: {
   return (
     <Section
       title="稳健推荐与依据"
-      subtitle="五项全满足才给分批关注 · 宁缺毋滥"
+      subtitle="五项全满足才分批关注 · OBV/ATR 只加分"
     >
       {!rec ? (
         <p
@@ -3935,7 +3937,7 @@ function RecommendationSection(props: {
         >
           {props.loading && <Spinner label="计算技术指标中" />}
           {props.loading
-            ? "正在按前复权日K计算 MACD、布林线、神奇九转、量价与均线，并核查近 5 日公告…"
+            ? "正在按前复权日K计算 MACD、布林线、神奇九转、量价、换手率、OBV、ATR 与均线，并核查近 5 日公告…"
             : "技术指标尚未取到，点上方「刷新」重新取数后这里会给出分级与逐项依据。"}
         </p>
       ) : (

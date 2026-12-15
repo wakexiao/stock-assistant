@@ -104,7 +104,12 @@ const searchItem = stockRef.extend({ listDate: z.string().nullable() });
 // ~/workspace/custom-skills/technical_analysis/scripts/ta.py: MACD
 // 12/26/9 EMA seeded with the first close, Bollinger 20/2 with
 // population SD, TD sequential （神奇九转） close vs 4 days ago, volume
-// ratio vs the prior 5 days excluding today. Extended with the
+// ratio vs the prior 5 days excluding today, turnover rate （换手率：
+// float shares ≈ float_market_cap / last_price from the auction
+// snapshot, daily volume / float shares, today vs 60-day mean), OBV
+// 10-day trend and ATR(14) vs the prior 14 days (both backtest-
+// validated bonus items only, never grading conditions).
+// Extended with the
 // backtest-calibrated events the grading needs: 跌破布林下轨后 5 个交易日
 // 内收回轨内 (confirmation entry), deviation from MA60, distance from
 // the 60-day high, and the last MACD cross with its DIF (to tell a
@@ -168,6 +173,42 @@ const technicalPayload = z.object({
     volRatio: num.default(null),
     vol5dVsPrev5dPct: num.default(null),
   }),
+  // 换手率 (ta.py 口径）: float shares ≈ float_market_cap / last_price
+  // from the auction snapshot, each day's turnover = volume / float
+  // shares. todayPct vs the 60-day mean (today included) and their
+  // ratio. error set when the auction call was attempted and failed
+  // (so the cache-freshness check does not refetch on every open);
+  // both null on rows cached before this field existed, which refetch
+  // once in the background. ETFs: not applicable, error explains.
+  turnoverRate: z
+    .object({
+      todayPct: num.default(null),
+      avg60Pct: num.default(null),
+      ratio: num.default(null),
+      error: z.string().nullable().default(null),
+    })
+    .default({ todayPct: null, avg60Pct: null, ratio: null, error: null }),
+  // OBV 能量潮 (ta.py 口径）: cumulative signed volume, trend = today
+  // vs 10 trading days ago. Backtest: 稳健买点 + OBV 上升 win 69% /
+  // 20d +5.83% (n=42) vs 62% base — bonus only, sample too small for
+  // a hard condition. Null on rows cached before this field existed
+  // (getStockDetail refetches those once in the background).
+  obv: z
+    .object({
+      trend10d: z.enum(["上升", "下降"]).nullable().default(null),
+    })
+    .default({ trend10d: null }),
+  // ATR(14) (ta.py 口径）: mean true range of the last 14 bars vs the
+  // 14 bars ending 14 days ago. Backtest: 收缩 win 66% / +3.56%,
+  // 放大 only 59% — bonus only. prevValue is the comparison window's
+  // ATR, shown so the 收缩/放大 read carries its numbers.
+  atr: z
+    .object({
+      value: num.default(null),
+      prevValue: num.default(null),
+      vsPrev14: z.enum(["收缩", "放大"]).nullable().default(null),
+    })
+    .default({ value: null, prevValue: null, vsPrev14: null }),
   notices: z.object({
     error: z.string().nullable().default(null),
     // False for ETFs: 个股公告筛选不适用.
@@ -626,11 +667,17 @@ function listTier(
 // -1.02%); 零轴上死叉后多数下跌 （胜率仅 38-41%); 多头排列中金叉追高
 // 20 日 -2.38% / 胜 33%，必须回避. Volume-ratio and RSI filters tested
 // useless or harmful, so 量价 is shown as reference only, never a
-// grading condition. The grade is deliberately stingy: partial setups
+// grading condition. Two later backtested bonus items (2026-12-15,
+// user asked for indicators they had not considered; KDJ 低位金叉 and
+// RSI<35 tested with no gain and were not adopted): OBV 近 10 日上升
+// lifts the 稳健买点 to win 69% / 20d +5.83% (n=42, from 62%), ATR
+// 收缩 win 66% / +3.56% （放大 only 59%). Both are 加分项 shown in the
+// basis, never part of the five grading conditions. The grade is
+// deliberately stingy: partial setups
 // are 等待确认/观望 with the missing conditions and trigger prices
 // spelled out, never rounded up to a recommendation.
 const BACKTEST_NOTE =
-  "回测依据（20 只股票近 5 年，technical_analysis 校准）：跌破布林下轨后收回轨内确认入场，20 日胜率 52%、平均 +1.57%；叠加低于 MA60 超 10% 后胜率 60%、+3.01%；再叠加 MACD 柱转强胜率 61%、+3.31%。高9 后 5 日平均 -0.92%；多头排列中金叉追高 20 日 -2.38%、胜率仅 33%，须回避。胜率不是保证，样本期以震荡市为主。";
+  "回测依据（20 只股票近 5 年，technical_analysis 校准）：跌破布林下轨后收回轨内确认入场，20 日胜率 52%、平均 +1.57%；叠加低于 MA60 超 10% 后胜率 60%、+3.01%；再叠加 MACD 柱转强胜率 61%、+3.31%。加分项（不作硬条件）：稳健买点叠加 OBV 近 10 日上升胜率 69%、20 日 +5.83%（样本 42 个）；ATR 收缩胜率 66%、+3.56%，放大仅 59%。KDJ 低位金叉、RSI<35 回测无增益，未采用。高9 后 5 日平均 -0.92%；多头排列中金叉追高 20 日 -2.38%、胜率仅 33%，须回避。胜率不是保证，样本期以震荡市为主。";
 const RECOMMENDATION_DISCLAIMER =
   "稳健分级宁缺毋滥：五项条件全满足才给「可分批关注」，信号稀少是正常的，多数时间应是等待或观望。技术面只管择时，消息面定性、估值定贵贱；盘中最后一根 K 线未收盘，收盘后信号可能变化。仅供参考，不构成投资建议。";
 
@@ -739,6 +786,177 @@ function sectorBasis(ctx: RecommendationContext): {
       ctx.sectorNames.length > 0
         ? `${dateNote}；本股所属行业/概念（${ctx.sectorNames.slice(0, 3).join("、")}）不在热门板块名单内，未硬凑匹配，只列市场领涨领跌作背景，不参与分级。`
         : `${dateNote}；尚未生成 Muse 分析、未匹配到所属板块，只列市场领涨领跌作背景，不参与分级。`,
+  };
+}
+
+// 换手率 basis item (technical_analysis 口径）: absolute bands
+// <1% 低迷 / 1-3% 正常 / 3-7% 活跃 / >7% 高换手 / >15% 极端， but the
+// ratio vs the stock's own 60-day mean is the primary read （大盘股
+// 标准下移、小盘股上移）. Interpretation is position-aware: low
+// position + expanding turnover = funds entering; high position +
+// surging turnover = distribution warning; ratio <0.5 = 地量磨底.
+// Reference only, never a grading condition: turnover confirms the
+// volume read in the same direction, it is not a buy/sell signal on
+// its own （回测：跌破下轨 + 地量 -0.85%，地量只配低9).
+function turnoverBasis(
+  t: Technical,
+  isEtf: boolean,
+): Recommendation["basis"][number] {
+  const tr = t.turnoverRate;
+  const label = "换手率（仅参考，不作条件）";
+  if (isEtf) {
+    return {
+      label,
+      status: "参考",
+      value: "ETF 不适用个股换手率口径",
+      detail:
+        "ETF 看跟踪指数成交与场内溢价，流通股本换手口径不适用，不参与分级。",
+    };
+  }
+  if (tr.todayPct === null) {
+    return {
+      label,
+      status: "未知",
+      value: "换手率暂缺",
+      detail: `流通市值快照未取到${tr.error ? `（${tr.error}）` : ""}，换手率无法计算；点上方「刷新」重试。缺失不影响五项分级条件。`,
+    };
+  }
+  const today = tr.todayPct;
+  const band =
+    today > 15
+      ? "极端"
+      : today > 7
+        ? "高换手"
+        : today >= 3
+          ? "活跃"
+          : today >= 1
+            ? "正常"
+            : "低迷";
+  const ratio = tr.ratio;
+  const ratioText =
+    ratio === null ? "相对倍数暂缺" : `为 60 日均值的 ${ratio.toFixed(2)} 倍`;
+  const value = `今日换手 ${today.toFixed(2)}%（${band}）· 60 日均 ${tr.avg60Pct === null ? "--" : `${tr.avg60Pct.toFixed(2)}%`} · ${ratioText}`;
+  const lowPosition =
+    (t.deviationMa60Pct !== null && t.deviationMa60Pct < -10) ||
+    (t.dist60dHighPct !== null && t.dist60dHighPct < -20) ||
+    (t.bollinger.pctB !== null && t.bollinger.pctB <= 20);
+  const highPosition =
+    (t.bollinger.pctB !== null && t.bollinger.pctB >= 80) ||
+    (t.dist60dHighPct !== null && t.dist60dHighPct >= -5);
+  const surging = (ratio !== null && ratio >= 1.5) || today > 7;
+  const shrinking = ratio !== null && ratio < 0.5;
+  const caveat =
+    "绝对分档只作粗参考（大盘股标准下移、小盘股上移），优先看相对自身 60 日均值的倍数；流通股本按流通市值/现价估算，盘中今日换手尚未走完、会低估全天。换手与量比同向验证，不单独作买卖信号、不参与五项分级。";
+  if (highPosition && surging) {
+    return {
+      label,
+      status: "警示",
+      value,
+      detail: `高位换手骤增：股价贴布林上轨/近 60 日高点时筹码交换明显放大，警惕派发与获利了结，高位放量滞涨尤其要防回调，不追高。${caveat}`,
+    };
+  }
+  if (lowPosition && surging) {
+    return {
+      label,
+      status: "参考",
+      value,
+      detail: `低位换手放大：股价深偏离 MA60/距高点较远时换手明显高于常态，有资金进场迹象；与布林下轨收回确认同向时可信度更高，但仍须等五项条件齐备。${caveat}`,
+    };
+  }
+  if (highPosition && shrinking) {
+    return {
+      label,
+      status: "参考",
+      value,
+      detail: `高位缩量：股价在高位但换手萎缩到 60 日均值一半以下，上攻动能衰减、追高意愿不足，防冲高回落；缩量也可能是获利盘惜售，结合布林 %B 与 MACD 柱方向看，不单独下结论。${caveat}`,
+    };
+  }
+  if (shrinking) {
+    return {
+      label,
+      status: "参考",
+      value,
+      detail: `地量低换手：换手萎缩到 60 日均值一半以下，抛压衰竭、常在磨底阶段；但回测显示跌破下轨 + 地量无效（-0.85%），地量只配低9，不能单独当买点。${caveat}`,
+    };
+  }
+  if (today > 7) {
+    return {
+      label,
+      status: "参考",
+      value,
+      detail: `今日${band}：筹码交换剧烈、多空分歧大，短线波动会放大；位置不算极端时先看量价与布林位置定方向，不凭换手本身下结论。${caveat}`,
+    };
+  }
+  return {
+    label,
+    status: "参考",
+    value,
+    detail: `换手${band}、相对自身常态无明显异动，没有异常资金进出信号。${caveat}`,
+  };
+}
+
+// OBV / ATR bonus items (2026-12-15 backtest, ta.py 口径）: both
+// validated as overlays on the 稳健买点 but kept as 加分项 only — OBV's
+// sample is 42, ATR is a volatility state, neither may veto or
+// substitute for the five grading conditions.
+function obvBasis(t: Technical): Recommendation["basis"][number] {
+  const label = "OBV 能量潮（加分项，不作条件）";
+  const trend = t.obv.trend10d;
+  if (trend === null) {
+    return {
+      label,
+      status: "未知",
+      value: "OBV 暂缺",
+      detail:
+        "旧缓存尚无 OBV 数据，后台刷新补齐后显示（或点上方「刷新」）。缺失不影响五项分级条件。",
+    };
+  }
+  if (trend === "上升") {
+    return {
+      label,
+      status: "参考",
+      value: "近 10 日上升 · 加分",
+      detail:
+        "价格还没明显动、量先动，资金在悄悄进场。回测：稳健买点叠加 OBV 近 10 日上升，胜率 62%→69%、20 日平均 +5.83%（样本 42 个）。样本偏小，只作加分、不当硬条件，也不能替代五项条件。",
+    };
+  }
+  return {
+    label,
+    status: "参考",
+    value: "近 10 日下降 · 不加分",
+    detail:
+      "量能方向与买点不一致，没有资金悄悄进场的迹象。回测中 OBV 上升叠加稳健买点胜率 69%、+5.83%（样本 42 个）；下降只是少了这项加分，不否决五项条件本身。",
+  };
+}
+
+function atrBasis(t: Technical): Recommendation["basis"][number] {
+  const label = "ATR 波动（加分项，不作条件）";
+  const { value, prevValue, vsPrev14 } = t.atr;
+  if (value === null || vsPrev14 === null) {
+    return {
+      label,
+      status: "未知",
+      value: "ATR 暂缺",
+      detail:
+        "旧缓存尚无 ATR 数据，后台刷新补齐后显示（或点上方「刷新」）。缺失不影响五项分级条件。",
+    };
+  }
+  const numbers = `ATR(14) ${value.toFixed(3)} 元（前 14 日 ${prevValue === null ? "--" : prevValue.toFixed(3)} 元）`;
+  if (vsPrev14 === "收缩") {
+    return {
+      label,
+      status: "参考",
+      value: `${numbers} · 收缩 · 加分`,
+      detail:
+        "波动收敛说明抛压枯竭、筹码趋于稳定。回测：稳健买点叠加 ATR 收缩胜率 66%、20 日 +3.56%。只作加分、不当硬条件，收缩本身不构成买点。",
+    };
+  }
+  return {
+    label,
+    status: "参考",
+    value: `${numbers} · 放大 · 不加分`,
+    detail:
+      "波动放大说明多空分歧仍大、抛压未枯竭。回测：ATR 放大时稳健买点胜率仅 59%（收缩为 66%、+3.56%）。只是少了这项加分，不否决五项条件本身；仓位上更宜分批、留余地。",
   };
 }
 
@@ -874,13 +1092,30 @@ function computeRecommendation(
   if (warnCross) {
     warnReasons.push(`MACD 零轴上死叉（${macd.lastCrossDate ?? ""}）`);
   }
+  // Bonus items ride along in the summary only when a setup is live
+  // or forming; they never change the grade.
+  const bonusParts: string[] = [];
+  if (t.obv.trend10d !== null) {
+    bonusParts.push(
+      t.obv.trend10d === "上升" ? "OBV 上升加分" : "OBV 下降不加分",
+    );
+  }
+  if (t.atr.vsPrev14 !== null) {
+    bonusParts.push(
+      t.atr.vsPrev14 === "收缩" ? "ATR 收缩加分" : "ATR 放大不加分",
+    );
+  }
+  const bonusText =
+    bonusParts.length > 0
+      ? `加分项：${bonusParts.join("、")}（不参与分级）。`
+      : "";
   const summary =
     grade === "谨慎/减仓警示"
       ? `出现${warnReasons.join(" + ")}警示，优先防回调、不追高；已有仓位按减仓警示对待，而不是加仓信号。五项买入条件满足 ${satisfied}/5。`
       : grade === "可分批关注"
-        ? "五项稳健条件全部满足：下轨收回确认 + 低于 MA60 超 10% + MACD 柱转强 + 近 5 日公告无重大利空 + 估值低估/合理。信号稀少，分批而非一次买满；收盘再跌破布林下轨则确认失效，需重新评估。"
+        ? `五项稳健条件全部满足：下轨收回确认 + 低于 MA60 超 10% + MACD 柱转强 + 近 5 日公告无重大利空 + 估值低估/合理。${bonusText}信号稀少，分批而非一次买满；收盘再跌破布林下轨则确认失效，需重新评估。`
         : grade === "等待确认"
-          ? `买点正在形成但条件未齐（满足 ${satisfied}/5），还差：${missing.join("；")}。条件未齐前不硬凑推荐。`
+          ? `买点正在形成但条件未齐（满足 ${satisfied}/5），还差：${missing.join("；")}。${bonusText}条件未齐前不硬凑推荐。`
           : `稳健买点未形成（只满足 ${satisfied}/5），宁缺毋滥，继续观望。触发参考：${missing.join("；")}。`;
 
   const maArrangement =
@@ -946,6 +1181,9 @@ function computeRecommendation(
       detail:
         "回测显示量比过滤无效甚至有害（跌破下轨 + 地量反而 -0.85%），所以量价只展示、不参与分级，避免过拟合。放量金叉在回测中是诱多（-1.75%），不是确认。",
     },
+    turnoverBasis(t, isEtf),
+    obvBasis(t),
+    atrBasis(t),
     {
       label: "均线位置与 60 日高点",
       status: chaseWarning ? "警示" : "参考",
@@ -1221,7 +1459,7 @@ export const Actions = {
 
   getStockDetail: defineAction({
     description:
-      "Returns quote snapshot, 1-year daily bars, valuation, financial indicators and the conservative 稳健推荐与依据 module for one A-share stock from 同花顺: technical indicators (MACD, Bollinger with lower-band reclaim confirmation, 神奇九转, volume ratio, MA5/10/20/60/120, deviation from MA60, distance from the 60-day high) computed from forward-adjusted daily bars, graded 可分批关注 only when reclaim + deep deviation + MACD histogram strengthening + no major-negative notices in 5 days + valuation tier 低估/合理 all hold （高9/零轴上死叉 override to 谨慎/减仓警示）, with every basis item and backtest evidence spelled out. Serves the 10-minute cache unless force is set; otherwise starts a background fetch job to poll with getJob, returning any stale cache meanwhile.",
+      "Returns quote snapshot, 1-year daily bars, valuation, financial indicators and the conservative 稳健推荐与依据 module for one A-share stock from 同花顺: technical indicators (MACD, Bollinger with lower-band reclaim confirmation, 神奇九转, volume ratio, turnover rate today vs 60-day mean with position-aware reading — 低位放大/高位骤增派发/地量磨底， reference only, OBV 10-day trend and ATR(14) contraction/expansion as backtest-validated bonus items only （加分项， never grading conditions), MA5/10/20/60/120, deviation from MA60, distance from the 60-day high) computed from forward-adjusted daily bars, graded 可分批关注 only when reclaim + deep deviation + MACD histogram strengthening + no major-negative notices in 5 days + valuation tier 低估/合理 all hold （高9/零轴上死叉 override to 谨慎/减仓警示）, with every basis item and backtest evidence spelled out. Serves the 10-minute cache unless force is set; otherwise starts a background fetch job to poll with getJob, returning any stale cache meanwhile.",
     request: stockRef.extend({ force: z.boolean().default(false) }),
     response: z.object({
       status: jobStatus,
@@ -1325,9 +1563,25 @@ export const Actions = {
               ),
             }
           : null;
+      // Fresh only when the technical payload carries the turnover
+      // rate (or a recorded attempt error) and the OBV/ATR bonus
+      // items: rows cached before those items existed serve stale
+      // while one background refetch fills them in, instead of
+      // hiding them for the whole cache window. A recorded technical
+      // error counts as attempted so a failed fetch does not refetch
+      // on every open.
+      const turnoverAttempted =
+        ref.assetType === "fund-etf" ||
+        payload?.technical?.turnoverRate.todayPct != null ||
+        payload?.technical?.turnoverRate.error != null;
+      const bonusAttempted =
+        payload?.technical?.obv.trend10d != null ||
+        payload?.technical?.error != null;
       if (
         hit &&
         payload?.technical &&
+        turnoverAttempted &&
+        bonusAttempted &&
         !args.force &&
         Date.now() - hit.fetchedAt.getTime() < DETAIL_CACHE_MS
       ) {
@@ -2909,10 +3163,13 @@ EMPTY_TECH = {
     "nineTurn": {"buyCount": 0, "sellCount": 0, "last9Type": None,
                  "last9Date": None, "last9TradingDaysAgo": None},
     "volume": {"volRatio": None, "vol5dVsPrev5dPct": None},
+    "turnoverRate": {"todayPct": None, "avg60Pct": None, "ratio": None, "error": None},
+    "obv": {"trend10d": None},
+    "atr": {"value": None, "prevValue": None, "vsPrev14": None},
     "notices": {"error": None, "applicable": True, "items": []},
 }
 
-def technical(notices):
+def technical(notices, auction):
     import datetime
     _ts, items = fetch_bars()
     bars = [b for b in items if b.get("close_price") is not None]
@@ -2989,6 +3246,34 @@ def technical(notices):
             last9_type, last9_date, last9_ago = "高9", dates[i], n - 1 - i
             break
     vol_ma5 = sum(vol[-6:-1]) / 5 if n >= 6 else 0
+    # 换手率 (ta.py): float shares ~= float_market_cap / last_price from
+    # the auction snapshot; each day's turnover = volume / float shares.
+    turnover_rate = {"todayPct": None, "avg60Pct": None, "ratio": None,
+                     "error": auction.get("error")}
+    float_shares = auction.get("floatShares")
+    if float_shares:
+        trs = [x / float_shares * 100 for x in vol]
+        window = trs[-60:]
+        avg60 = round(sum(window) / len(window), 2)
+        turnover_rate = {
+            "todayPct": round(trs[-1], 2),
+            "avg60Pct": avg60,
+            "ratio": round(trs[-1] / avg60, 2) if avg60 else None,
+            "error": None,
+        }
+    # OBV 与 ATR (ta.py): OBV cumulative signed volume, trend today vs
+    # 10 trading days ago; ATR(14) mean true range vs the 14 bars
+    # ending 14 days ago. Bonus items only, never grading conditions.
+    obv = [0]
+    for i in range(1, n):
+        obv.append(obv[-1] + (vol[i] if close[i] > close[i - 1] else -vol[i] if close[i] < close[i - 1] else 0))
+    obv_trend = "上升" if obv[-1] > obv[-11] else "下降"
+    highs = [b.get("high_price") or close[i] for i, b in enumerate(bars)]
+    lows = [b.get("low_price") or close[i] for i, b in enumerate(bars)]
+    def atr(end):
+        return sum(max(highs[j] - lows[j], abs(highs[j] - close[j - 1]), abs(lows[j] - close[j - 1])) for j in range(end - 13, end + 1)) / 14
+    atr_now = atr(n - 1)
+    atr_prev = atr(n - 15)
     mas = {}
     for period in (5, 10, 20, 60, 120):
         series = sma(close, period)
@@ -3033,6 +3318,13 @@ def technical(notices):
         "volume": {
             "volRatio": round(vol[-1] / vol_ma5, 2) if vol_ma5 else None,
             "vol5dVsPrev5dPct": round((sum(vol[-5:]) / sum(vol[-10:-5]) - 1) * 100, 1) if n >= 10 and sum(vol[-10:-5]) else None,
+        },
+        "turnoverRate": turnover_rate,
+        "obv": {"trend10d": obv_trend},
+        "atr": {
+            "value": round(atr_now, 3),
+            "prevValue": round(atr_prev, 3),
+            "vsPrev14": "收缩" if atr_now < atr_prev else "放大",
         },
         "notices": notices,
     }
@@ -3089,9 +3381,31 @@ def fetch_notices():
             notices["error"] = str(e)
     return notices
 
+def fetch_auction():
+    # Float shares for the turnover rate (ta.py): float_market_cap /
+    # last_price from the auction snapshot. Best-effort: any failure
+    # leaves turnoverRate null with the error recorded, never blocks
+    # the rest of the detail. ETFs skip it (口径不适用）.
+    if IS_ETF:
+        return {"floatShares": None, "error": "ETF 不适用个股换手率口径"}
+    try:
+        data = call("/api/a-share/auction/snapshot?thscodes=%s&stage=final" % CODE)
+        items = data.get("item") or []
+        if not items:
+            raise RuntimeError("竞价快照未返回该股票")
+        it = items[0]
+        float_cap = it.get("float_market_cap")
+        last_price = it.get("last_price")
+        if not float_cap or not last_price:
+            raise RuntimeError("竞价快照缺流通市值或现价")
+        return {"floatShares": float_cap / last_price, "error": None}
+    except Exception as e:
+        return {"floatShares": None, "error": str(e)}
+
 # All independent 同花顺 calls in parallel: snapshot, daily bars (one
 # 400-calendar-day call, ~270 bars, serving both the 1-year chart and
-# the technical indicators), valuation, financials and notices. The
+# the technical indicators), valuation, financials, notices and the
+# auction snapshot (float shares for 换手率）. The
 # financial report fallback stays serial inside its own task (first
 # candidate usually has data; parallelizing all periods would waste
 # quota), but it no longer blocks the other sections.
@@ -3101,6 +3415,7 @@ fetched = parallel({
     "valuation": lambda: section(valuation, {"timestamp": None, "item": None}),
     "financial": lambda: section(financial, {"report": None, "abilities": []}),
     "notices": fetch_notices,
+    "auction": fetch_auction,
 })
 payload = {
     "thscode": REF["thscode"],
@@ -3108,7 +3423,7 @@ payload = {
     "name": REF["name"],
     "exchange": REF["exchange"],
     "assetType": REF.get("assetType") or "a-share",
-    "technical": section(lambda: technical(fetched["notices"]), EMPTY_TECH),
+    "technical": section(lambda: technical(fetched["notices"], fetched["auction"]), EMPTY_TECH),
     "snapshot": fetched["snapshot"],
     "history": section(history, {"timestamp": None, "bars": []}),
     "valuation": fetched["valuation"],
@@ -3117,7 +3432,7 @@ payload = {
 save(payload)
 print("saved", OUT)
 `;
-  return `${taskPreamble(jobId, "saveStockDetail", `取 ${ref.name}（${ref.thscode}）的行情快照、近一年日K、估值、财务指标，并按 ta.py 口径计算技术指标（MACD/布林线/神奇九转/量比/均线）与近 5 日公告`)}\n${script}\`\`\``;
+  return `${taskPreamble(jobId, "saveStockDetail", `取 ${ref.name}（${ref.thscode}）的行情快照、近一年日K、估值、财务指标，并按 ta.py 口径计算技术指标（MACD/布林线/神奇九转/量比/换手率/OBV/ATR/均线）与近 5 日公告`)}\n${script}\`\`\``;
 }
 
 
