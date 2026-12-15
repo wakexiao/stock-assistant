@@ -1212,23 +1212,23 @@ export function App() {
         </header>
       ) : (
       <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--bg)] pt-safe">
-        <div className="mx-auto w-full max-w-3xl px-4 pb-3 pt-3">
-          <form onSubmit={submitSearch} className="flex gap-2">
+        <div className="mx-auto w-full max-w-3xl px-4 pb-2.5 pt-2.5">
+          <form onSubmit={submitSearch} className="flex gap-1.5">
             <input
               {...FIELDS.searchStocks.q}
               aria-label="股票代码或名称"
               value={input}
               onChange={(event) => setInput(event.target.value)}
               placeholder="输入代码或名称，如 600519 / 贵州茅台"
-              className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-base outline-none placeholder:text-[var(--dim)] focus:border-[var(--accent)]"
+              className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[15px] leading-5 outline-none placeholder:text-[var(--dim)] focus:border-[var(--accent)]"
             />
             <button
               type="submit"
               disabled={search.isPending || pendingSearch !== null}
-              className="shrink-0 rounded-xl bg-[var(--accent)] px-5 py-3 text-base font-medium text-[var(--on-accent)] disabled:opacity-60"
+              className="shrink-0 rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium leading-5 text-[var(--on-accent)] disabled:opacity-60"
             >
               {search.isPending || pendingSearch ? (
-                <span className="flex items-center gap-2">
+                <span className="flex items-center gap-1.5">
                   <Spinner label="搜索中" /> 搜索中…
                 </span>
               ) : (
@@ -1237,14 +1237,14 @@ export function App() {
             </button>
           </form>
           {inputError && (
-            <p role="alert" className="pt-2 text-sm text-[var(--up)]">
+            <p role="alert" className="pt-1.5 text-[13px] text-[var(--up)]">
               {inputError}
             </p>
           )}
           {searchNote && (
             <p
               role="status"
-              className="flex items-center gap-2 pt-2 text-sm text-[var(--dim)]"
+              className="flex items-center gap-1.5 pt-1.5 text-[13px] text-[var(--dim)]"
             >
               {(search.isPending || pendingSearch) && (
                 <Spinner label="搜索中" />
@@ -1317,15 +1317,17 @@ export function App() {
           )}
           <nav
             aria-label="持仓与自选组切换"
-            className="mt-3 flex flex-wrap gap-2 pb-1"
+            className="mt-2 flex flex-wrap gap-1.5 pb-0.5"
           >
             <TabButton
+              compact
               label="持仓"
               active={effectiveTab === "holdings" && !selected}
               onClick={() => switchTab("holdings")}
             />
             {groups.map((group) => (
               <TabButton
+                compact
                 key={group.id}
                 label={group.name}
                 active={effectiveTab === group.id && !selected}
@@ -1333,6 +1335,7 @@ export function App() {
               />
             ))}
             <TabButton
+              compact
               label="最近查询"
               active={effectiveTab === "recent" && !selected}
               onClick={() => switchTab("recent")}
@@ -1345,7 +1348,7 @@ export function App() {
                 setCreateGroupError("");
                 setSelected(null);
               }}
-              className="shrink-0 rounded-full border border-dashed border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm text-[var(--dim)]"
+              className="shrink-0 rounded-full border border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[13px] leading-[18px] text-[var(--dim)]"
             >
               ＋ 新建自选组
             </button>
@@ -1358,7 +1361,7 @@ export function App() {
                   setShowGroupSort(!showGroupSort);
                   setGroupSortError(null);
                 }}
-                className="shrink-0 rounded-full border border-dashed border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm text-[var(--dim)]"
+                className="shrink-0 rounded-full border border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[13px] leading-[18px] text-[var(--dim)]"
               >
                 分组排序
               </button>
@@ -1678,6 +1681,9 @@ function TabButton(props: {
   label: string;
   active: boolean;
   onClick: () => void;
+  // Home 持仓/自选/最近查询 row only; detail tabs keep the roomier size.
+  // Compact still clears the 32px min-height tap floor in theme.css.
+  compact?: boolean;
 }) {
   return (
     <button
@@ -1685,7 +1691,11 @@ function TabButton(props: {
       aria-label={`切换到${props.label}`}
       aria-pressed={props.active}
       onClick={props.onClick}
-      className="shrink-0 rounded-full px-4 py-2 text-sm font-medium"
+      className={
+        props.compact
+          ? "shrink-0 rounded-full px-3 py-1.5 text-[13px] font-medium leading-[18px]"
+          : "shrink-0 rounded-full px-4 py-2 text-sm font-medium"
+      }
       style={
         props.active
           ? { background: "var(--accent)", color: "var(--on-accent)" }
