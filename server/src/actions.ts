@@ -23,16 +23,26 @@ const VALUATION_FRESH_MS = 6 * 60 * 60 * 1000;
 const SEARCH_CACHE_MS = 24 * 60 * 60 * 1000;
 const JOB_STALE_MS = 10 * 60 * 1000;
 const ANALYSIS_FRESH_MS = 12 * 60 * 60 * 1000;
-// Sector board （热门板块涨跌） freshness: while either market is in its
-// session the board shows today's intraday moves, so the cache shrinks
-// to 5 minutes; outside sessions each group is a settled close that only
-// changes once a day, so a few hours of cache spares both the 同花顺
-// daily quota and Yahoo. A new Asia/Shanghai day always refetches (the
-// US close lands ~05:00 CST, inside the same CST morning), and crossing
-// an open/close boundary with a cache from before it always refetches
-// so 盘中 never shows yesterday and 收盘 never keeps a stale 盘中 label.
+// Sector board （热门板块涨跌） freshness (2026-12-15, user request:
+// 非开盘且已是最新收盘就不要再取数，省同花顺额度）. Judged per market:
+// while a market is in session its group is today's intraday moves and
+// the cache is 5 minutes; outside the session, once the cached group is
+// the latest completed close it stays fresh indefinitely — over the
+// evening, the weekend, and the next pre-open — until that market next
+// opens or a newer close exists. A refetch happens only when a market
+// enters its session, when its cached close predates the latest
+// completed session, or when the cached group is unusable (fetch
+// failure, retried at most every SECTOR_FRESH_MS in the same session
+// phase). Manual 刷新 (force) always refetches.
 const SECTOR_FRESH_MS = 3 * 60 * 60 * 1000;
 const SECTOR_INTRADAY_FRESH_MS = 5 * 60 * 1000;
+// Grace after an open/close before a fetch result proves the session
+// really did not happen (holiday) or its close is final, absorbing
+// provider lag right at the boundary. Also the retry window after an
+// in-session fetch that still returned yesterday's close (holiday or
+// provider lag): serve it briefly instead of looping fetch jobs, then
+// try again.
+const SECTOR_BOUNDARY_GRACE_MIN = 15;
 // Valuation methodology version. v1 used PEG 0.8-1.2 as "fair", which
 // labeled most A-shares 高估. v2 (equity_research skill, adapted from
 // anthropics/financial-services): trading comps vs sector median/peers
@@ -525,6 +535,16 @@ const sectorGroup = z.object({
   source: z.string().max(200),
   error: z.string().max(500).nullable(),
   items: z.array(sectorItem).max(40),
+  // Per-group fetch stamps (ISO), stamped by saveSectorBoards: groups
+  // are fetched independently now, so the board-level fetchedAt cannot
+  // speak for a group kept from cache. fetchedAt = when this group's
+  // data was fetched; attemptedAt = last fetch attempt for this group
+  // (a failed attempt keeps the old data but still stamps attemptedAt,
+  // which drives the anti-loop retry windows without falsely proving
+  // a holiday). Null on snapshots cached before these fields existed;
+  // freshness then falls back to the board-level fetchedAt.
+  fetchedAt: z.string().nullable().default(null),
+  attemptedAt: z.string().nullable().default(null),
 });
 const sectorBoardPayload = z.object({
   aShare: sectorGroup,
@@ -1218,8 +1238,8 @@ export const Actions = {
         exchange: args.exchange,
         assetType: args.assetType,
       };
-      await touchStock(ctx, ref, true);
-      const [cached, analysisRows, boardRows] = await Promise.all([
+      const [, cached, analysisRows, boardRows] = await Promise.all([
+        touchStock(ctx, ref, true),
         db
           .select()
           .from(schema.detailCache)
@@ -1534,12 +1554,14 @@ export const Actions = {
         exchange: args.exchange,
         assetType: args.assetType,
       };
-      await touchStock(ctx, ref, false);
-      const rows = await db
-        .select()
-        .from(schema.analyses)
-        .where(eq(schema.analyses.thscode, ref.thscode))
-        .limit(1);
+      const [, rows] = await Promise.all([
+        touchStock(ctx, ref, false),
+        db
+          .select()
+          .from(schema.analyses)
+          .where(eq(schema.analyses.thscode, ref.thscode))
+          .limit(1),
+      ]);
       const hit = rows[0];
       const cached = hit
         ? {
@@ -1603,7 +1625,7 @@ export const Actions = {
 
   getSectorBoards: defineAction({
     description:
-      "Returns the sector board shown below the pre-market briefing: A股热门板块涨跌 from 同花顺 concept/industry index daily bars, and 美股板块涨跌 from Yahoo Finance sector/theme ETF proxies, each group labeled with its mode (intraday = today's session, 盘中·今日； close = last completed session, 上一交易日 / 隔夜）, trade date and source. During either market's session (A股 9:30-15:00 Asia/Shanghai, 美股 9:30-16:00 America/New_York, weekdays) the group shows today's intraday moves and the cache is fresh for only 5 minutes; outside sessions the cache lasts 3 hours. Crossing an open/close boundary always refetches. Otherwise starts a background fetch job to poll with getJob, returning the stale snapshot meanwhile when one exists.",
+      "Returns the sector board shown below the pre-market briefing: A股热门板块涨跌 from 同花顺 concept/industry index daily bars, and 美股板块涨跌 from Yahoo Finance sector/theme ETF proxies, each group labeled with its mode (intraday = today's session, 盘中·今日； close = last completed session, 上一交易日 / 隔夜）, trade date and source. Freshness is judged per market (A股 9:30-15:00 Asia/Shanghai, 美股 9:30-16:00 America/New_York, weekdays): during a market's session its group shows today's intraday moves with a 5-minute cache (A股 lunch reuses the morning snapshot); outside the session, once the cached group is the latest completed close it is served from cache with no new fetch — through the evening, weekend and next pre-open — until that market next opens or a newer close exists, and it is left out of fetch jobs the other market triggers (US intraday refreshes never spend 同花顺 quota on the closed A股 board). Only a market that needs it, or whose cached group is unusable, starts a background fetch job to poll with getJob, returning the stale snapshot meanwhile when one exists. force=true always refetches both.",
     request: z.object({ force: z.boolean().default(false) }),
     response: z.object({
       status: jobStatus,
@@ -1627,16 +1649,18 @@ export const Actions = {
             fetchedAt: hit.fetchedAt.toISOString(),
           }
         : null;
-      const fresh =
-        hit &&
-        board &&
-        !args.force &&
-        sectorBoardFresh(board, hit.fetchedAt, new Date());
-      if (fresh) {
+      // Per-market needs: only stale markets join the fetch job, so a
+      // settled close is never refetched just because the other market
+      // is intraday. No cache yet, or a manual force, fetches both.
+      const needs =
+        hit && board && !args.force
+          ? sectorFetchNeeds(board, hit.fetchedAt, new Date())
+          : { aShare: true, us: true };
+      if (!needs.aShare && !needs.us) {
         return { status: "done" as const, jobId: null, board, error: null };
       }
       const job = await startJob(ctx, "sectors", cstDateKey(new Date()), (jobId) =>
-        sectorTaskMessage(jobId),
+        sectorTaskMessage(jobId, needs),
       );
       return { status: job.status, jobId: job.id, board, error: job.error };
     },
@@ -2162,7 +2186,7 @@ export const Actions = {
 
   saveSectorBoards: defineAction({
     description:
-      "Saves the sector board snapshot fetched by the background agent (A股热门板块涨跌 from 同花顺, 美股板块涨跌 from Yahoo Finance ETF proxies; each group carries mode intraday during its market's session — today's moves — or close for the last completed session; payloadFile is base64 JSON via $file).",
+      "Saves the sector board groups fetched by the background agent (A股热门板块涨跌 from 同花顺, 美股板块涨跌 from Yahoo Finance ETF proxies; each group carries mode intraday during its market's session — today's moves — or close for the last completed session). The payload may contain only the market(s) that needed a fetch; the other group is kept from the cached snapshot. payloadFile is base64 JSON via $file.",
     request: z.object({
       jobId: z.number().int().positive(),
       payloadFile: z.string().min(1),
@@ -2176,26 +2200,83 @@ export const Actions = {
         await finishJob(ctx, job.id, raw.error);
         return { ok: false };
       }
-      const payload = sectorBoardPayload.parse(raw);
-      const hasData =
-        payload.aShare.items.some((i) => i.changePct !== null) ||
-        payload.us.items.some((i) => i.changePct !== null);
-      if (!hasData) {
-        // Keep the previous snapshot rather than overwriting it with an
-        // empty board; the client shows the failure next to the old data.
-        await finishJob(
-          ctx,
-          job.id,
-          payload.aShare.error ?? payload.us.error ?? "板块数据未返回结果",
-        );
+      const fetched = z
+        .object({
+          aShare: sectorGroup.optional(),
+          us: sectorGroup.optional(),
+        })
+        .parse(raw);
+      const rows = await db
+        .select()
+        .from(schema.sectorBoards)
+        .orderBy(desc(schema.sectorBoards.id))
+        .limit(1);
+      const previous = rows[0]
+        ? sectorBoardPayload.parse(JSON.parse(rows[0].payload))
+        : null;
+      const now = new Date();
+      const nowIso = now.toISOString();
+      // Merge per group: a fetched group with data replaces the cached
+      // one (stamping its data + attempt times); a fetched group with
+      // no data keeps the cached group and only stamps the attempt, so
+      // old tiles stay visible and the retry windows can prevent a
+      // fetch loop without the failure proving a holiday. A group that
+      // was not fetched is kept exactly as cached.
+      let anyData = false;
+      let firstError: string | null = null;
+      const mergeGroup = (
+        next: z.infer<typeof sectorGroup> | undefined,
+        cached: z.infer<typeof sectorGroup> | undefined,
+        placeholder: z.infer<typeof sectorGroup>,
+      ): z.infer<typeof sectorGroup> => {
+        if (!next) return cached ?? placeholder;
+        if (next.error && !firstError) firstError = next.error;
+        if (next.items.some((i) => i.changePct !== null)) {
+          anyData = true;
+          return { ...next, fetchedAt: nowIso, attemptedAt: nowIso };
+        }
+        if (cached) return { ...cached, attemptedAt: nowIso };
+        return { ...next, fetchedAt: nowIso, attemptedAt: nowIso };
+      };
+      const payload: SectorBoardData = {
+        aShare: mergeGroup(fetched.aShare, previous?.aShare, {
+          mode: "close",
+          tradeDate: null,
+          source: "同花顺金融数据 API（概念/行业指数日线）",
+          error: "A股板块数据尚未取到。",
+          items: A_SHARE_SECTORS.map((s) => ({ ...s, changePct: null })),
+          fetchedAt: null,
+          attemptedAt: null,
+        }),
+        us: mergeGroup(fetched.us, previous?.us, {
+          mode: "close",
+          tradeDate: null,
+          source: "Yahoo Finance 公开行情（主题/板块 ETF 代理）",
+          error: "美股板块数据尚未取到。",
+          items: US_SECTORS.map((s) => ({ ...s, changePct: null })),
+          fetchedAt: null,
+          attemptedAt: null,
+        }),
+      };
+      if (!anyData && !previous) {
+        // Nothing cached and nothing fetched: keep the empty state
+        // rather than storing an empty board.
+        await finishJob(ctx, job.id, firstError ?? "板块数据未返回结果");
         return { ok: false };
       }
       await db.insert(schema.sectorBoards).values({
         payload: JSON.stringify(payload),
-        fetchedAt: new Date(),
+        fetchedAt: now,
       });
-      await finishJob(ctx, job.id, null);
+      // Broadcast even on a failed attempt: the attemptedAt stamps make
+      // the recheck serve cache through the retry window instead of
+      // immediately starting another job.
       ctx.invalidateQueries(["sector-boards"]);
+      if (!anyData) {
+        await finishJob(ctx, job.id, firstError ?? "板块数据未返回结果");
+        return { ok: false };
+      }
+      await finishJob(ctx, job.id, null);
       return { ok: true };
     },
   }),
@@ -2622,6 +2703,35 @@ def section(fn, empty):
         result["error"] = str(e)
         return result
 
+# Every call() is a helper subprocess + network round trip, so sections
+# that do not depend on each other run concurrently instead of serially
+# (user feedback 2026-12-15: 获取数据等待很长）. Cap workers so a burst
+# does not hammer the API.
+def parallel(tasks):
+    from concurrent.futures import ThreadPoolExecutor
+    if not tasks:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(len(tasks), 8)) as ex:
+        futures = {name: ex.submit(fn) for name, fn in tasks.items()}
+        return {name: f.result() for name, f in futures.items()}
+
+def parallel_grab(result, tasks):
+    from concurrent.futures import ThreadPoolExecutor
+    def run(item):
+        name, fn = item
+        try:
+            return name, fn(), None
+        except Exception as e:
+            return name, None, str(e)
+    if not tasks:
+        return
+    with ThreadPoolExecutor(max_workers=min(len(tasks), 8)) as ex:
+        for name, value, error in ex.map(run, tasks.items()):
+            if error is not None:
+                result["errors"][name] = error
+            else:
+                result[name] = value
+
 def save(payload):
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False)
@@ -2664,26 +2774,31 @@ try:
     shares = [i["thscode"] for i in ITEMS if i["assetType"] != "fund-etf"]
     etfs = [i["thscode"] for i in ITEMS if i["assetType"] == "fund-etf"]
     items = []
-    # One batched valuation call for every A-share, feeding the
-    # preliminary tier badges in the lists. Its failure must not block
-    # the price save, so it is best-effort with a flag.
-    vals = {}
-    valuation_ok = False
-    if shares:
+    # Batched calls only (one per asset class, one valuation call for
+    # every A-share feeding the list tier badges), run in parallel.
+    # Valuation failure must not block the price save: best-effort flag.
+    def fetch_valuations():
         try:
-            vdata = call("/api/a-share/valuations/snapshot?thscodes=%s" % ",".join(shares))
-            for it in (vdata.get("item") or []):
-                vals[it.get("thscode")] = {
-                    "peTtm": it.get("pe_ttm"),
-                    "peMrq": it.get("pe_mrq"),
-                    "pbMrq": it.get("pb_mrq"),
-                }
-            valuation_ok = True
+            return True, call("/api/a-share/valuations/snapshot?thscodes=%s" % ",".join(shares))
         except Exception:
-            valuation_ok = False
+            return False, {}
+    tasks = {}
     if shares:
-        data = call("/api/a-share/prices/snapshot?thscodes=%s" % ",".join(shares))
-        for it in (data.get("item") or []):
+        tasks["valuations"] = fetch_valuations
+        tasks["shares"] = lambda: call("/api/a-share/prices/snapshot?thscodes=%s" % ",".join(shares))
+    if etfs:
+        tasks["etfs"] = lambda: call("/api/fund/market/snapshot?thscode=%s" % ",".join(etfs))
+    got = parallel(tasks)
+    valuation_ok, vdata = got.get("valuations") or (False, {})
+    vals = {}
+    for it in (vdata.get("item") or []):
+        vals[it.get("thscode")] = {
+            "peTtm": it.get("pe_ttm"),
+            "peMrq": it.get("pe_mrq"),
+            "pbMrq": it.get("pb_mrq"),
+        }
+    if shares:
+        for it in (got["shares"].get("item") or []):
             v = vals.get(it.get("thscode")) or {}
             items.append({
                 "thscode": it.get("thscode"),
@@ -2694,12 +2809,11 @@ try:
                 "pbMrq": v.get("pbMrq"),
             })
     if etfs:
-        data = call("/api/fund/market/snapshot?thscode=%s" % ",".join(etfs))
         items += [{
             "thscode": it.get("thscode"),
             "lastPrice": it.get("last_price"),
             "changePct": it.get("price_change_ratio_pct"),
-        } for it in (data.get("item") or [])]
+        } for it in (got["etfs"].get("item") or [])]
     save({"error": None, "valuationOk": valuation_ok, "items": items})
 except Exception as e:
     save({"error": str(e), "items": []})
@@ -2745,11 +2859,17 @@ def snapshot():
 _bars_cache = {}
 
 def fetch_bars():
+    if "error" in _bars_cache:
+        raise _bars_cache["error"]
     if "items" not in _bars_cache:
-        if IS_ETF:
-            data = call("/api/fund/market/historical?thscode=%s&interval=1d&start=%d&end=%d" % (CODE, ${start}, ${now}))
-        else:
-            data = call("/api/a-share/prices/historical?thscode=%s&interval=1d&start=%d&end=%d&adjust=forward" % (CODE, ${start}, ${now}))
+        try:
+            if IS_ETF:
+                data = call("/api/fund/market/historical?thscode=%s&interval=1d&start=%d&end=%d" % (CODE, ${start}, ${now}))
+            else:
+                data = call("/api/a-share/prices/historical?thscode=%s&interval=1d&start=%d&end=%d&adjust=forward" % (CODE, ${start}, ${now}))
+        except Exception as e:
+            _bars_cache["error"] = e
+            raise
         items = sorted(data.get("item") or [], key=lambda b: b.get("date_ms") or 0)
         _bars_cache["items"] = items
         _bars_cache["timestamp"] = data.get("timestamp")
@@ -2792,7 +2912,7 @@ EMPTY_TECH = {
     "notices": {"error": None, "applicable": True, "items": []},
 }
 
-def technical():
+def technical(notices):
     import datetime
     _ts, items = fetch_bars()
     bars = [b for b in items if b.get("close_price") is not None]
@@ -2879,13 +2999,6 @@ def technical():
         if n > days and close[-1 - days]:
             return round((close[-1] / close[-1 - days] - 1) * 100, 2)
         return None
-    notices = {"error": None, "applicable": not IS_ETF, "items": []}
-    if not IS_ETF:
-        try:
-            data = call("/api/news/notice/list?thscode=%s&ctime=0&limit=10&classify=all" % CODE)
-            notices["items"] = [{"title": i.get("title") or "", "date": i.get("date")} for i in (data.get("items") or [])]
-        except Exception as e:
-            notices["error"] = str(e)
     return {
         "date": dates[-1], "close": close[-1], "bars": n,
         "ma5": mas[5], "ma10": mas[10], "ma20": mas[20],
@@ -2966,17 +3079,40 @@ def financial():
         return empty
     raise RuntimeError(last_error or "财务指标接口未返回数据")
 
+def fetch_notices():
+    notices = {"error": None, "applicable": not IS_ETF, "items": []}
+    if not IS_ETF:
+        try:
+            data = call("/api/news/notice/list?thscode=%s&ctime=0&limit=10&classify=all" % CODE)
+            notices["items"] = [{"title": i.get("title") or "", "date": i.get("date")} for i in (data.get("items") or [])]
+        except Exception as e:
+            notices["error"] = str(e)
+    return notices
+
+# All independent 同花顺 calls in parallel: snapshot, daily bars (one
+# 400-calendar-day call, ~270 bars, serving both the 1-year chart and
+# the technical indicators), valuation, financials and notices. The
+# financial report fallback stays serial inside its own task (first
+# candidate usually has data; parallelizing all periods would waste
+# quota), but it no longer blocks the other sections.
+fetched = parallel({
+    "snapshot": lambda: section(snapshot, {"timestamp": None, "item": None}),
+    "bars": lambda: section(lambda: {"timestamp": fetch_bars()[0]}, {"timestamp": None}),
+    "valuation": lambda: section(valuation, {"timestamp": None, "item": None}),
+    "financial": lambda: section(financial, {"report": None, "abilities": []}),
+    "notices": fetch_notices,
+})
 payload = {
     "thscode": REF["thscode"],
     "ticker": REF["ticker"],
     "name": REF["name"],
     "exchange": REF["exchange"],
     "assetType": REF.get("assetType") or "a-share",
-    "technical": section(technical, EMPTY_TECH),
-    "snapshot": section(snapshot, {"timestamp": None, "item": None}),
+    "technical": section(lambda: technical(fetched["notices"]), EMPTY_TECH),
+    "snapshot": fetched["snapshot"],
     "history": section(history, {"timestamp": None, "bars": []}),
-    "valuation": section(valuation, {"timestamp": None, "item": None}),
-    "financial": section(financial, {"report": None, "abilities": []}),
+    "valuation": fetched["valuation"],
+    "financial": fetched["financial"],
 }
 save(payload)
 print("saved", OUT)
@@ -2999,18 +3135,14 @@ CODE = REF["thscode"]
 IS_ETF = ${isEtf ? "True" : "False"}
 result = {"ref": REF, "errors": {}}
 
-def grab(name, fn):
-    try:
-        result[name] = fn()
-    except Exception as e:
-        result["errors"][name] = str(e)
+TASKS = {}
 
 def snapshot():
     path = ("/api/fund/market/snapshot?thscode=" if IS_ETF else "/api/a-share/prices/snapshot?thscodes=") + CODE
     data = call(path)
     items = data.get("item") or []
     return {"timestamp": data.get("timestamp"), "item": items[0] if items else None}
-grab("snapshot", snapshot)
+TASKS["snapshot"] = snapshot
 
 def trend():
     if IS_ETF:
@@ -3039,14 +3171,14 @@ def trend():
         "volRatio20vs60": round(statistics.mean(vols[-20:]) / statistics.mean(vols[-60:]), 2) if len(vols) >= 60 and statistics.mean(vols[-60:]) else None,
         "recentCloses": closes[-10:],
     }
-grab("trend", trend)
+TASKS["trend"] = trend
 
 if not IS_ETF:
     def valuation():
         data = call("/api/a-share/valuations/snapshot?thscodes=" + CODE)
         items = data.get("item") or []
         return {"timestamp": data.get("timestamp"), "item": items[0] if items else None}
-    grab("valuation", valuation)
+    TASKS["valuation"] = valuation
 
     def financial():
         wanted = ["calculate_operating_income_yoy_growth_ratio","operating_income_yoy_growth_ratio","calculate_parent_holder_net_profit_yoy_growth_ratio","net_profit_yoy_growth_ratio","operating_profit_yoy_growth_ratio","total_assets_growth_ratio","sale_gross_margin","sale_net_interest_ratio","total_assets_net_ratio","index_weighted_avg_roe","index_deduct_weighted_avg_roe","assets_debt_ratio","current_ratio","quick_ratio","cash_ratio","earned_interest_multiple","inventory_turnover_ratio","receive_account_turnover_ratio","net_profit_cash_content","operating_cash_flow_net_divide_income","cash_operating_index","operating_cash_net_yoy_growth_ratio"]
@@ -3060,7 +3192,7 @@ if not IS_ETF:
             if flat:
                 return {"report": data.get("report") or report, "indicators": flat}
         return {"report": None, "indicators": {}}
-    grab("financial", financial)
+    TASKS["financial"] = financial
 
     def income():
         data = call("/api/a-share/financials/income-statements?thscode=%s&period=quarterly&limit=8" % CODE)
@@ -3074,27 +3206,28 @@ if not IS_ETF:
                 "basicEps": it.get("basic_eps"),
             })
         return rows
-    grab("income", income)
+    TASKS["income"] = income
 
     def dragon():
         data = call("/api/a-share/special-data/dragon-tiger-list")
         mine = [it for it in (data.get("stock_items") or []) if it.get("thscode") == CODE]
         return {"tradeDate": data.get("trade_date"), "items": mine}
-    grab("dragonTiger", dragon)
+    TASKS["dragonTiger"] = dragon
 
 if IS_ETF:
     def fund_profile():
         data = call("/api/fund/profile/detail?thscode=" + CODE)
         items = data.get("item") or []
         return {"timestamp": data.get("timestamp"), "item": items[0] if items else None}
-    grab("fundProfile", fund_profile)
+    TASKS["fundProfile"] = fund_profile
 
 def news():
     from urllib.parse import quote
     data = call("/api/news/stock/timeline-list?thscode=%s&offset=first&size=6" % CODE)
     return [{"title": i.get("title"), "source": i.get("source"), "publishTimeMs": i.get("publish_time_ms"), "summary": (i.get("summary") or "")[:200]} for i in (data.get("items") or [])]
-grab("news", news)
+TASKS["news"] = news
 
+parallel_grab(result, TASKS)
 save(result)
 print("saved", OUT)
 `;
@@ -3146,11 +3279,7 @@ import time
 REFS = ${JSON.stringify(refs)}
 result = {"holdings": REFS, "errors": {}, "generatedAtMs": int(time.time() * 1000)}
 
-def grab(name, fn):
-    try:
-        result[name] = fn()
-    except Exception as e:
-        result["errors"][name] = str(e)
+TASKS = {}
 
 def snapshots():
     shares = [r["thscode"] for r in REFS if r["assetType"] != "fund-etf"]
@@ -3165,19 +3294,19 @@ def snapshots():
         data = call("/api/fund/market/snapshot?thscode=%s" % ",".join(etfs))
         items += data.get("item") or []
     return {"timestamp": ts, "items": items}
-grab("snapshots", snapshots)
+TASKS["snapshots"] = snapshots
 
 def indices():
     data = call("/api/a-share-index/prices/snapshot?thscodes=000001.SH,399001.SZ,399006.SZ")
     return {"timestamp": data.get("timestamp"), "items": data.get("item") or []}
-grab("indices", indices)
+TASKS["indices"] = indices
 
 def dragon():
     data = call("/api/a-share/special-data/dragon-tiger-list")
     codes = {r["thscode"] for r in REFS}
     return {"tradeDate": data.get("trade_date"),
             "mine": [it for it in (data.get("stock_items") or []) if it.get("thscode") in codes]}
-grab("dragonTiger", dragon)
+TASKS["dragonTiger"] = dragon
 
 def valuations():
     shares = [r["thscode"] for r in REFS if r["assetType"] != "fund-etf"]
@@ -3185,7 +3314,7 @@ def valuations():
         return {"items": []}
     data = call("/api/a-share/valuations/snapshot?thscodes=%s" % ",".join(shares))
     return {"timestamp": data.get("timestamp"), "items": data.get("item") or []}
-grab("valuations", valuations)
+TASKS["valuations"] = valuations
 
 # Overnight flash: page each column back to roughly the previous trading
 # day's close (weekend-aware), dedupe across columns (tags overlap heavily).
@@ -3199,8 +3328,8 @@ def flash():
     while cutoff.weekday() >= 5:
         cutoff -= datetime.timedelta(days=1)
     cutoff_ms = int(cutoff.timestamp() * 1000)
-    seen = {}
-    for tag_id, label in [(21107, "美股"), (21103, "A股"), (21105, "港股")]:
+    def fetch_column(tag_id, label):
+        found = {}
         seq = "0"
         for _ in range(8):
             data = call("/api/news/flash/list?tag_id=%d&seq=%s" % (tag_id, seq))
@@ -3209,8 +3338,8 @@ def flash():
                 break
             for it in items:
                 t = it.get("create_time_ms") or 0
-                if t >= cutoff_ms and it.get("id") not in seen:
-                    seen[it.get("id")] = {
+                if t >= cutoff_ms and it.get("id") not in found:
+                    found[it.get("id")] = {
                         "column": label,
                         "title": it.get("title"),
                         "summary": (it.get("summary") or "")[:160],
@@ -3219,36 +3348,39 @@ def flash():
             seq = items[-1].get("seq") or "0"
             if (items[-1].get("create_time_ms") or 0) < cutoff_ms:
                 break
+        return found
+    seen = {}
+    columns = parallel({label: (lambda t=tag_id, l=label: fetch_column(t, l)) for tag_id, label in [(21107, "美股"), (21103, "A股"), (21105, "港股")]})
+    for found in columns.values():
+        for item_id, item in found.items():
+            seen.setdefault(item_id, item)
     out = sorted(seen.values(), key=lambda x: x["createTimeMs"], reverse=True)
     return {"sinceMs": cutoff_ms, "items": out[:160]}
-grab("flash", flash)
+TASKS["flash"] = flash
 
 def holding_notices():
-    out = {}
-    for r in REFS:
-        if r["assetType"] == "fund-etf":
-            continue
-        code = r["thscode"]
+    def fetch(code):
         try:
             data = call("/api/news/notice/list?thscode=%s&ctime=0&limit=6&classify=all" % code)
-            out[code] = [{"title": i.get("title"), "date": i.get("date")} for i in (data.get("items") or [])]
+            return [{"title": i.get("title"), "date": i.get("date")} for i in (data.get("items") or [])]
         except Exception as e:
-            out[code] = [{"title": "公告获取失败：" + str(e), "date": None}]
-    return out
-grab("holdingNotices", holding_notices)
+            return [{"title": "公告获取失败：" + str(e), "date": None}]
+    codes = [r["thscode"] for r in REFS if r["assetType"] != "fund-etf"]
+    return parallel({c: (lambda c=c: fetch(c)) for c in codes})
+TASKS["holdingNotices"] = holding_notices
 
 def holding_news():
-    out = {}
-    for r in REFS:
-        code = r["thscode"]
+    def fetch(code):
         try:
             data = call("/api/news/stock/timeline-list?thscode=%s&offset=first&size=3" % code)
-            out[code] = [{"title": i.get("title"), "source": i.get("source"), "publishTimeMs": i.get("publish_time_ms"), "summary": (i.get("summary") or "")[:160]} for i in (data.get("items") or [])]
+            return [{"title": i.get("title"), "source": i.get("source"), "publishTimeMs": i.get("publish_time_ms"), "summary": (i.get("summary") or "")[:160]} for i in (data.get("items") or [])]
         except Exception as e:
-            out[code] = [{"title": "新闻获取失败：" + str(e)}]
-    return out
-grab("holdingNews", holding_news)
+            return [{"title": "新闻获取失败：" + str(e)}]
+    codes = [r["thscode"] for r in REFS]
+    return parallel({c: (lambda c=c: fetch(c)) for c in codes})
+TASKS["holdingNews"] = holding_news
 
+parallel_grab(result, TASKS)
 save(result)
 print("saved", OUT)
 `;
@@ -3367,12 +3499,18 @@ function zonedClock(date: Date, timeZone: string): ZonedClock {
 }
 
 // Session windows in local minutes. A股 lunch break (11:30-13:00) stays
-// inside the window: the board already holds today's morning moves and
-// the 5-minute cache simply re-checks on open. Holidays are not known
-// to the clock; the fetch script decides intraday vs close from whether
-// today's bar actually exists, and the boundary rules below only force
-// one refetch after an open/close crossing, never a loop.
+// inside the window, but a snapshot taken after the morning close is
+// settled for the whole break (nothing moves until 13:00). Holidays are
+// not known to the clock; the fetch script decides intraday vs close
+// from whether today's bar actually exists. Inside a session window a
+// yesterday-dated close is never settled (holiday vs provider lag is
+// indistinguishable, and the client does not poll while both groups
+// are close-mode, so the cost is one fetch per page open); once the
+// close has passed, the off-session rule proves the holiday from the
+// fetch time and settles it.
 const A_SHARE_OPEN_MIN = 9 * 60 + 30;
+const A_SHARE_LUNCH_START_MIN = 11 * 60 + 30;
+const A_SHARE_LUNCH_END_MIN = 13 * 60;
 const A_SHARE_CLOSE_MIN = 15 * 60;
 const US_OPEN_MIN = 9 * 60 + 30;
 const US_CLOSE_MIN = 16 * 60;
@@ -3386,56 +3524,198 @@ function inSession(clock: ZonedClock, openMin: number, closeMin: number) {
   );
 }
 
-function sectorBoardFresh(
-  board: SectorBoardData,
-  fetchedAt: Date,
+function shiftDateKey(dateKey: string, days: number): string {
+  const [y = 1970, m = 1, d = 1] = dateKey.split("-").map(Number);
+  const date = new Date(Date.UTC(y, m - 1, d + days));
+  return date.toISOString().slice(0, 10);
+}
+
+// The most recent date whose session could already be complete at this
+// clock reading: today once a weekday close has passed, otherwise the
+// previous weekday. A holiday makes the true latest close older than
+// this; the fetch time tells the two apart (see sectorGroupFresh).
+function latestPossibleCloseDate(
+  clock: ZonedClock,
+  closeMin: number,
+): string {
+  if (
+    clock.weekday >= 1 &&
+    clock.weekday <= 5 &&
+    clock.minutes >= closeMin
+  ) {
+    return clock.dateKey;
+  }
+  const daysBack =
+    clock.weekday === 0 ? 2 : clock.weekday === 1 ? 3 : 1;
+  return shiftDateKey(clock.dateKey, -daysBack);
+}
+
+// Which session phase a clock reading belongs to, for telling whether a
+// boundary (open or close) was crossed since the fetch.
+function sessionPhase(
+  clock: ZonedClock,
+  openMin: number,
+  closeMin: number,
+): string {
+  return inSession(clock, openMin, closeMin)
+    ? `live:${clock.dateKey}`
+    : `off:${latestPossibleCloseDate(clock, closeMin)}`;
+}
+
+// A group counts as usable data when it carries a trade date and most
+// tiles resolved; a couple of missing tiles (shown as --) do not block
+// settling, but a failed/empty group must not settle forever.
+function sectorGroupUsable(group: SectorBoardData["aShare"]): boolean {
+  if (!group.tradeDate || group.items.length === 0) return false;
+  const valid = group.items.filter((i) => i.changePct !== null).length;
+  return valid >= Math.ceil(group.items.length * 0.75);
+}
+
+// Per-market freshness. The board refetches only when at least one
+// market's group is not fresh, so a settled market never causes a fetch
+// on its own — and while one market is intraday the other rides along
+// in the same job, already settled for its next off-hours stretch.
+function parseStamp(value: string | null, fallback: Date): Date {
+  if (!value) return fallback;
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? fallback : parsed;
+}
+
+// Per-market freshness. Only the markets whose group is not fresh are
+// refetched (see getSectorBoards / sectorTaskMessage), so a settled
+// market never causes a fetch — not even while the other market is
+// intraday and refreshing every 5 minutes.
+function sectorGroupFresh(
+  group: SectorBoardData["aShare"],
+  boardFetchedAt: Date,
   now: Date,
+  timeZone: string,
+  openMin: number,
+  closeMin: number,
+  lunch?: { startMin: number; endMin: number },
 ): boolean {
-  if (cstDateKey(fetchedAt) !== cstDateKey(now)) return false;
-  const aNow = zonedClock(now, "Asia/Shanghai");
-  const aFetched = zonedClock(fetchedAt, "Asia/Shanghai");
-  const usNow = zonedClock(now, "America/New_York");
-  const usFetched = zonedClock(fetchedAt, "America/New_York");
-  const aLive = inSession(aNow, A_SHARE_OPEN_MIN, A_SHARE_CLOSE_MIN);
-  const usLive = inSession(usNow, US_OPEN_MIN, US_CLOSE_MIN);
-  // Cache from before today's open cannot hold today's intraday moves.
-  if (
-    aLive &&
-    (aFetched.dateKey < aNow.dateKey || aFetched.minutes < A_SHARE_OPEN_MIN)
-  ) {
-    return false;
+  // Data time vs attempt time: holiday proof and intraday age read the
+  // data stamp; anti-loop retry windows read the attempt stamp, so a
+  // failed fetch neither loops nor falsely proves a holiday. Legacy
+  // snapshots without per-group stamps fall back to the board stamp.
+  const fetchedAt = parseStamp(group.fetchedAt, boardFetchedAt);
+  const attemptedAt = parseStamp(group.attemptedAt, fetchedAt);
+  const nowClock = zonedClock(now, timeZone);
+  const fetchedClock = zonedClock(fetchedAt, timeZone);
+  const attemptedClock = zonedClock(attemptedAt, timeZone);
+  const ageMs = now.getTime() - fetchedAt.getTime();
+  const attemptAgeMs = now.getTime() - attemptedAt.getTime();
+  const attemptSamePhase =
+    sessionPhase(nowClock, openMin, closeMin) ===
+    sessionPhase(attemptedClock, openMin, closeMin);
+  const retryWindowMs = SECTOR_BOUNDARY_GRACE_MIN * 60 * 1000;
+  const usable = sectorGroupUsable(group);
+
+  if (inSession(nowClock, openMin, closeMin)) {
+    if (usable && group.mode === "intraday" && group.tradeDate === nowClock.dateKey) {
+      // A股 lunch: a snapshot from after the morning close cannot
+      // change until the afternoon session, so it serves the break.
+      if (
+        lunch &&
+        nowClock.minutes >= lunch.startMin &&
+        nowClock.minutes < lunch.endMin &&
+        fetchedClock.dateKey === nowClock.dateKey &&
+        fetchedClock.minutes >= lunch.startMin
+      ) {
+        return true;
+      }
+      // Intraday: 5-minute cache, and only a fetch from inside today's
+      // session can hold today's moves.
+      return (
+        fetchedClock.dateKey === nowClock.dateKey &&
+        fetchedClock.minutes >= openMin &&
+        ageMs < SECTOR_INTRADAY_FRESH_MS
+      );
+    }
+    // Close mode dated today inside the session window: the session
+    // already ended early (US early close) and this is its final close.
+    // Settled for the rest of the window.
+    if (
+      usable &&
+      group.mode === "close" &&
+      group.tradeDate === nowClock.dateKey &&
+      fetchedClock.dateKey === nowClock.dateKey &&
+      fetchedClock.minutes >= openMin + SECTOR_BOUNDARY_GRACE_MIN
+    ) {
+      return true;
+    }
+    // A close dated before today does NOT settle in-session: the clock
+    // cannot tell a holiday from a provider still returning yesterday's
+    // bars, and locking yesterday in for a whole trading day is worse
+    // than refetching during a holiday session window. But a fetch
+    // attempted inside today's session that just came back with
+    // yesterday's close (or failed) is served for a short retry window
+    // instead of looping fetch jobs on every recheck; the off-session
+    // rule below settles it for good once the close has passed.
+    // Entering the session with a pre-open cache always fetches: the
+    // attempt predates today's open, so the window does not apply.
+    return (
+      attemptedClock.dateKey === nowClock.dateKey &&
+      attemptedClock.minutes >= openMin &&
+      attemptAgeMs < retryWindowMs
+    );
   }
-  if (
-    usLive &&
-    (usFetched.dateKey < usNow.dateKey || usFetched.minutes < US_OPEN_MIN)
-  ) {
-    return false;
+
+  // Outside the session. Anything but a usable close (an intraday
+  // snapshot past its close, a failed group) refetches — once, for the
+  // final close — unless that fetch just failed in this same phase.
+  if (!usable || group.mode !== "close") {
+    return attemptSamePhase && attemptAgeMs < SECTOR_FRESH_MS;
   }
-  // Cache taken intraday must not keep its 盘中 label past the close;
-  // refetch once for the final close.
-  if (
-    board.aShare.mode === "intraday" &&
-    aNow.weekday >= 1 &&
-    aNow.weekday <= 5 &&
-    aNow.minutes >= A_SHARE_CLOSE_MIN &&
-    aFetched.dateKey === aNow.dateKey &&
-    aFetched.minutes < A_SHARE_CLOSE_MIN
-  ) {
-    return false;
+  const latestClose = latestPossibleCloseDate(nowClock, closeMin);
+  // Cached close is the latest completed session (or an early close
+  // dated after it): settled until the market next opens, however old
+  // the snapshot is — evening, weekend, next pre-open all reuse it.
+  if (group.tradeDate !== null && group.tradeDate >= latestClose) {
+    return true;
   }
-  if (
-    board.us.mode === "intraday" &&
-    usNow.weekday >= 1 &&
-    usNow.weekday <= 5 &&
-    usNow.minutes >= US_CLOSE_MIN &&
-    usFetched.dateKey === usNow.dateKey &&
-    usFetched.minutes < US_CLOSE_MIN
-  ) {
-    return false;
-  }
-  const windowMs =
-    aLive || usLive ? SECTOR_INTRADAY_FRESH_MS : SECTOR_FRESH_MS;
-  return now.getTime() - fetchedAt.getTime() < windowMs;
+  // Cached close predates the latest possible session. If the data
+  // fetch itself happened after that session's close (plus grace), the
+  // source already had its chance to return it and did not: that date
+  // was a holiday and the cached close really is the latest. A fetch
+  // from before that close proves nothing, so refetch for the newer
+  // close — but not repeatedly within the retry window right after an
+  // attempt that just returned this same data.
+  const fetchedAfterLatestClose =
+    fetchedClock.dateKey > latestClose ||
+    (fetchedClock.dateKey === latestClose &&
+      fetchedClock.minutes >= closeMin + SECTOR_BOUNDARY_GRACE_MIN);
+  if (fetchedAfterLatestClose) return true;
+  return attemptSamePhase && attemptAgeMs < retryWindowMs;
+}
+
+// Which markets need a fetch right now. A settled market is left out
+// of the fetch job entirely, so e.g. US intraday refreshes never touch
+// the 同花顺 quota for the already-closed A股 board.
+function sectorFetchNeeds(
+  board: SectorBoardData,
+  boardFetchedAt: Date,
+  now: Date,
+): { aShare: boolean; us: boolean } {
+  return {
+    aShare: !sectorGroupFresh(
+      board.aShare,
+      boardFetchedAt,
+      now,
+      "Asia/Shanghai",
+      A_SHARE_OPEN_MIN,
+      A_SHARE_CLOSE_MIN,
+      { startMin: A_SHARE_LUNCH_START_MIN, endMin: A_SHARE_LUNCH_END_MIN },
+    ),
+    us: !sectorGroupFresh(
+      board.us,
+      boardFetchedAt,
+      now,
+      "America/New_York",
+      US_OPEN_MIN,
+      US_CLOSE_MIN,
+    ),
+  };
 }
 
 // Intraday rule (user request 2026-12-15: 盘中就用当天的数据): while a
@@ -3449,12 +3729,20 @@ function sectorBoardFresh(
 // regularMarketChangePercent during the regular session (session bounds
 // from currentTradingPeriod, epoch-based so DST and early closes are
 // handled), daily bars otherwise. One group failing never blocks the
-// other.
-function sectorTaskMessage(jobId: number): string {
+// other. Only the markets that need a fetch run at all: a settled
+// close group is kept from cache by saveSectorBoards, so US intraday
+// refreshes spend no 同花顺 quota on the closed A股 board and A股
+// intraday refreshes skip Yahoo.
+function sectorTaskMessage(
+  jobId: number,
+  needs: { aShare: boolean; us: boolean },
+): string {
   const script = `${PY_COMMON}
 import datetime, time, urllib.request
 from zoneinfo import ZoneInfo
 
+FETCH_A = ${needs.aShare ? "True" : "False"}
+FETCH_US = ${needs.us ? "True" : "False"}
 A_SECTORS = ${JSON.stringify(A_SHARE_SECTORS)}
 US_SECTORS = ${JSON.stringify(US_SECTORS)}
 CST = datetime.timezone(datetime.timedelta(hours=8))
@@ -3473,12 +3761,16 @@ def a_share_group():
     results = {}
     errors = []
     codes = [s["code"] for s in A_SECTORS]
-    for i in range(0, len(codes), 10):
-        batch = codes[i:i + 10]
+    # 18 indices in two batched calls (endpoint cap 10/call), in parallel.
+    def fetch_batch(batch):
         try:
-            data = call("/api/a-share-index/prices/historical-batch?thscodes=%s&interval=1d&start=%d&end=%d" % (",".join(batch), start_ms, now_ms))
+            return call("/api/a-share-index/prices/historical-batch?thscodes=%s&interval=1d&start=%d&end=%d" % (",".join(batch), start_ms, now_ms)), None
         except Exception as e:
-            errors.append(str(e))
+            return None, str(e)
+    batches = [codes[i:i + 10] for i in range(0, len(codes), 10)]
+    for data, error in parallel({"b%d" % i: (lambda b=batch: fetch_batch(b)) for i, batch in enumerate(batches)}).values():
+        if error is not None:
+            errors.append(error)
             continue
         for group in data.get("item") or []:
             code = group.get("thscode")
@@ -3584,20 +3876,18 @@ def us_group():
                 results[code] = us_change(responses[0])
     except Exception as e:
         spark_error = str(e)
-    # Per-ticker chart fallback for anything the batch missed.
-    for item in items:
-        got = results.get(item["code"])
-        if got and got[0] is not None:
-            continue
+    # Per-ticker chart fallback for anything the batch missed, in parallel.
+    missing = [i["code"] for i in items if not (results.get(i["code"]) and results[i["code"]][0] is not None)]
+    def fetch_chart(code):
         try:
-            data = yahoo_json("https://query1.finance.yahoo.com/v8/finance/chart/%s?range=10d&interval=1d" % item["code"])
+            data = yahoo_json("https://query1.finance.yahoo.com/v8/finance/chart/%s?range=10d&interval=1d" % code)
             result = (data.get("chart", {}).get("result") or [None])[0]
-            if result:
-                change = us_change(result)
-                if change[0] is not None:
-                    results[item["code"]] = change
+            return us_change(result) if result else None
         except Exception:
-            pass
+            return None
+    for code, change in parallel({c: (lambda c=c: fetch_chart(c)) for c in missing}).items():
+        if change and change[0] is not None:
+            results[code] = change
     intraday = any(v[2] for v in results.values() if v[0] is not None)
     trade_dates = []
     for code, (change, day, is_intraday) in results.items():
@@ -3621,19 +3911,30 @@ def us_group():
         "items": items,
     }
 
-payload = {}
-try:
-    payload["aShare"] = a_share_group()
-except Exception as e:
-    payload["aShare"] = {"mode": "close", "tradeDate": None, "source": "同花顺金融数据 API（概念/行业指数日线）", "error": "A股板块取数失败：" + str(e), "items": [dict(s, changePct=None) for s in A_SECTORS]}
-try:
-    payload["us"] = us_group()
-except Exception as e:
-    payload["us"] = {"mode": "close", "tradeDate": None, "source": "Yahoo Finance 公开行情（主题/板块 ETF 代理）", "error": "美股板块取数失败：" + str(e), "items": [dict(s, changePct=None) for s in US_SECTORS]}
+def safe_group(fn, source, sectors):
+    try:
+        return fn()
+    except Exception as e:
+        return {"mode": "close", "tradeDate": None, "source": source, "error": "板块取数失败：" + str(e), "items": [dict(s, changePct=None) for s in sectors]}
+
+# Both markets in parallel when both are needed; a settled market is
+# not fetched at all (FETCH_* flags from the server freshness check).
+tasks = {}
+if FETCH_A:
+    tasks["aShare"] = lambda: safe_group(a_share_group, "同花顺金融数据 API（概念/行业指数日线）", A_SECTORS)
+if FETCH_US:
+    tasks["us"] = lambda: safe_group(us_group, "Yahoo Finance 公开行情（主题/板块 ETF 代理）", US_SECTORS)
+payload = parallel(tasks)
 save(payload)
 print("saved", OUT)
 `;
-  return `${taskPreamble(jobId, "saveSectorBoards", "取热门板块涨跌：A股盘中（9:30-15:00）取今日涨跌、非盘中取上一交易日收盘（同花顺概念/行业指数日线），美股盘中（美东9:30-16:00）取今日涨跌、非盘中取隔夜收盘（Yahoo Finance 主题/板块 ETF）")}\n${script}\`\`\``;
+  const what =
+    needs.aShare && needs.us
+      ? "取热门板块涨跌：A股盘中（9:30-15:00）取今日涨跌、非盘中取上一交易日收盘（同花顺概念/行业指数日线），美股盘中（美东9:30-16:00）取今日涨跌、非盘中取隔夜收盘（Yahoo Finance 主题/板块 ETF）"
+      : needs.aShare
+        ? "只取A股热门板块涨跌（盘中9:30-15:00取今日涨跌、非盘中取上一交易日收盘，同花顺概念/行业指数日线）；美股板块已是最新收盘，用缓存，不用取"
+        : "只取美股板块涨跌（盘中美东9:30-16:00取今日涨跌、非盘中取隔夜收盘，Yahoo Finance 主题/板块 ETF）；A股板块已是最新收盘，用缓存，不用取（省同花顺额度）";
+  return `${taskPreamble(jobId, "saveSectorBoards", what)}\n${script}\`\`\``;
 }
 
 // Latest report period whose disclosure deadline has passed (Asia/Shanghai),

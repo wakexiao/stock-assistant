@@ -304,6 +304,20 @@ export function App() {
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [pendingAnalysis, setPendingAnalysis] = useState<{ jobId: number; ref: StockRef } | null>(null);
   const handledJobs = useRef(new Set<number>());
+  // Session cache for stale-while-revalidate: reopening a stock viewed
+  // this session renders its last detail/analysis instantly while the
+  // server cache check / background refresh runs behind it. The server
+  // likewise returns its stale cache immediately and refreshes in a
+  // background job, so a stock page never waits on 同花顺 to render
+  // when any cached copy exists.
+  const detailCacheRef = useRef(new Map<string, Detail>());
+  const analysisCacheRef = useRef(new Map<string, Analysis>());
+  // Which stock is open right now, for dropping late mutation results
+  // after a fast switch to another stock.
+  const selectedRef = useRef<StockRef | null>(initialUi?.selected ?? null);
+  useEffect(() => {
+    selectedRef.current = selected;
+  }, [selected]);
   const [activeTab, setActiveTab] = useState<TabKey>(
     initialUi?.tab ?? "holdings",
   );
@@ -875,7 +889,13 @@ export function App() {
     mutationFn: (args: { ref: StockRef; force: boolean }) =>
       api.getStockDetail({ ...args.ref, force: args.force }),
     onSuccess: (data, args) => {
-      if (data.detail) setDetailData(data.detail);
+      if (data.detail) {
+        detailCacheRef.current.set(args.ref.thscode, data.detail);
+        // Only paint if this stock is still the open one.
+        if (selectedRef.current?.thscode === args.ref.thscode) {
+          setDetailData(data.detail);
+        }
+      }
       if (data.status === "pending" && data.jobId) {
         setDetailError(null);
         setPendingDetail({ jobId: data.jobId, ref: args.ref });
@@ -915,7 +935,12 @@ export function App() {
     mutationFn: (args: { ref: StockRef; force: boolean }) =>
       api.getAnalysis({ ...args.ref, force: args.force }),
     onSuccess: (data, args) => {
-      if (data.analysis) setAnalysisData(data.analysis);
+      if (data.analysis) {
+        analysisCacheRef.current.set(args.ref.thscode, data.analysis);
+        if (selectedRef.current?.thscode === args.ref.thscode) {
+          setAnalysisData(data.analysis);
+        }
+      }
       if (data.status === "pending" && data.jobId) {
         setAnalysisError(null);
         setPendingAnalysis({ jobId: data.jobId, ref: args.ref });
@@ -1098,13 +1123,16 @@ export function App() {
 
   function openStock(ref: StockRef) {
     setSelected(ref);
-    setDetailData(null);
+    // Cache-first: paint the last seen detail/analysis immediately,
+    // then let the mutations revalidate behind it (行情先出、分析后到，
+    // both start together and render as each lands).
+    setDetailData(detailCacheRef.current.get(ref.thscode) ?? null);
     setDetailError(null);
     setPendingDetail(null);
     setSearchItems(null);
     setSearchNote("");
     setPickerFor(null);
-    setAnalysisData(null);
+    setAnalysisData(analysisCacheRef.current.get(ref.thscode) ?? null);
     setAnalysisError(null);
     setPendingAnalysis(null);
     startDetail.mutate({ ref, force: false });
@@ -2342,8 +2370,11 @@ function BriefingBody({ body }: { body: string }) {
 // During a market's session its group shows today's intraday moves
 // (server cache 5 minutes, this query re-checks every 5 minutes while
 // intraday); outside the session it shows the last completed close
-// （上一交易日 / 隔夜， cache a few hours). A status badge beside the
-// module title states the visible group's session + trade date
+// （上一交易日 / 隔夜）, and once the cached close is the latest one the
+// server serves it with no new fetch until that market next opens or a
+// newer close exists — the 刷新 button still forces a fetch. A status
+// badge beside the module title states the visible group's session +
+// trade date
 // （盘中 pulsing green / 午间休市 / 今日收盘 / 上一交易日 grey).
 // Opening the page only starts a fetch job when the cache is stale, and
 // the previous board stays visible while a refresh runs.
@@ -2644,18 +2675,23 @@ function SectorBoardsSection() {
               title="A股热门板块"
               dateLabel={aLabel}
               group={board.aShare}
-              updatedAt={board.fetchedAt}
+              updatedAt={board.aShare.fetchedAt ?? board.fetchedAt}
             />
           ) : (
             <SectorGroup
               title="美股板块"
               dateLabel={usLabel}
               group={board.us}
-              updatedAt={board.fetchedAt}
+              updatedAt={board.us.fetchedAt ?? board.fetchedAt}
             />
           )}
           <p className="pt-3 text-xs leading-relaxed text-[var(--dim)]">
-            更新于 {fmtDateTime(board.fetchedAt)}。
+            更新于{" "}
+            {fmtDateTime(
+              (market === "a" ? board.aShare.fetchedAt : board.us.fetchedAt) ??
+                board.fetchedAt,
+            )}
+            。
             {market === "us" &&
               `美股无同花顺板块接口，用主题/板块 ETF 代理（每格标注代码），涨跌为 ETF ${board.us.mode === "intraday" ? "盘中" : "隔夜收盘"}涨跌。`}
           </p>
