@@ -75,12 +75,136 @@ const num = z.number().nullable();
 
 const searchItem = stockRef.extend({ listDate: z.string().nullable() });
 
+// Technical indicators for the 稳健推荐与依据 module (2026-12-15, user
+// request: recommendations must be conservative and show their basis).
+// Computed by the detail fetch script from 同花顺前复权日K (400 calendar
+// days) with exactly the formulas in
+// ~/workspace/custom-skills/technical_analysis/scripts/ta.py: MACD
+// 12/26/9 EMA seeded with the first close, Bollinger 20/2 with
+// population SD, TD sequential （神奇九转） close vs 4 days ago, volume
+// ratio vs the prior 5 days excluding today. Extended with the
+// backtest-calibrated events the grading needs: 跌破布林下轨后 5 个交易日
+// 内收回轨内 (confirmation entry), deviation from MA60, distance from
+// the 60-day high, and the last MACD cross with its DIF (to tell a
+// 零轴上死叉 from a 零轴下死叉）. Notices are the latest 同花顺公告 titles;
+// the server screens the last 5 calendar days for major negatives.
+// Null on detail rows cached before this module existed (getStockDetail
+// refetches those instead of serving them as fresh).
+const technicalPayload = z.object({
+  error: z.string().nullable().default(null),
+  // Last bar date (Asia/Shanghai); intraday this is today's unclosed bar.
+  date: z.string().nullable().default(null),
+  close: num.default(null),
+  bars: z.number().default(0),
+  ma5: num.default(null),
+  ma10: num.default(null),
+  ma20: num.default(null),
+  ma60: num.default(null),
+  ma120: num.default(null),
+  // (close / MA60 - 1) * 100; below -10 is the deep-deviation filter.
+  deviationMa60Pct: num.default(null),
+  // (close / 60-day high - 1) * 100, negative below the high.
+  dist60dHighPct: num.default(null),
+  high60: num.default(null),
+  low60: num.default(null),
+  chg5dPct: num.default(null),
+  chg20dPct: num.default(null),
+  macd: z.object({
+    dif: num.default(null),
+    dea: num.default(null),
+    hist: num.default(null),
+    histPrev: num.default(null),
+    zeroAxis: z.enum(["上方", "下方"]).nullable().default(null),
+    lastCrossType: z.enum(["金叉", "死叉"]).nullable().default(null),
+    lastCrossDate: z.string().nullable().default(null),
+    lastCrossTradingDaysAgo: num.default(null),
+    lastCrossDif: num.default(null),
+  }),
+  bollinger: z.object({
+    upper: num.default(null),
+    mid: num.default(null),
+    lower: num.default(null),
+    bandwidthPct: num.default(null),
+    pctB: num.default(null),
+    belowLower: z.boolean().default(false),
+    // Confirmation entry: broke below the lower band and closed back
+    // inside within 5 trading days, the reclaim within the last 5
+    // trading days and price still inside the band.
+    reclaim: z.boolean().default(false),
+    breakDate: z.string().nullable().default(null),
+    reclaimDate: z.string().nullable().default(null),
+    reclaimTradingDaysAgo: num.default(null),
+  }),
+  nineTurn: z.object({
+    buyCount: z.number().default(0),
+    sellCount: z.number().default(0),
+    last9Type: z.enum(["低9", "高9"]).nullable().default(null),
+    last9Date: z.string().nullable().default(null),
+    last9TradingDaysAgo: num.default(null),
+  }),
+  volume: z.object({
+    volRatio: num.default(null),
+    vol5dVsPrev5dPct: num.default(null),
+  }),
+  notices: z.object({
+    error: z.string().nullable().default(null),
+    // False for ETFs: 个股公告筛选不适用.
+    applicable: z.boolean().default(true),
+    items: z
+      .array(
+        z.object({
+          title: z.string().max(300),
+          date: z.string().nullable().default(null),
+        }),
+      )
+      .max(20)
+      .default([]),
+  }),
+});
+type Technical = z.infer<typeof technicalPayload>;
+
+// Conservative recommendation graded server-side from the technical
+// payload + valuation tier + sector board, with every basis item
+// spelled out (current value, judgment, backtest evidence). Only when
+// all five conditions hold — 下轨收回确认 + 低于 MA60 超 10% + MACD 柱
+// 转强 + 近 5 日公告无重大利空 + 估值低估/合理 — is the grade
+// 可分批关注； 高9 / 零轴上死叉 override to 谨慎/减仓警示. Signals are
+// deliberately rare （宁缺毋滥）; this is information, not advice.
+const recommendationPayload = z.object({
+  grade: z.enum(["可分批关注", "等待确认", "观望", "谨慎/减仓警示"]),
+  summary: z.string(),
+  satisfiedCount: z.number(),
+  totalConditions: z.number(),
+  // Conditions still missing, each with its trigger price/level.
+  missing: z.array(z.string()),
+  basis: z.array(
+    z.object({
+      label: z.string(),
+      status: z.enum(["满足", "未满足", "警示", "参考", "未知"]),
+      value: z.string(),
+      detail: z.string(),
+    }),
+  ),
+  notices: z.array(
+    z.object({
+      title: z.string(),
+      date: z.string().nullable(),
+      flagged: z.boolean(),
+    }),
+  ),
+  backtestNote: z.string(),
+  disclaimer: z.string(),
+  asOf: z.string().nullable(),
+});
+type Recommendation = z.infer<typeof recommendationPayload>;
+
 const detailPayload = z.object({
   thscode: z.string(),
   ticker: z.string(),
   name: z.string(),
   exchange: z.string().nullable(),
   assetType: z.string().default("a-share"),
+  technical: technicalPayload.nullable().default(null),
   snapshot: z.object({
     error: z.string().nullable(),
     timestamp: num,
@@ -143,6 +267,10 @@ const detailPayload = z.object({
 const detailResponse = detailPayload.extend({
   fetchedAt: z.string(),
   fromCache: z.boolean(),
+  // Graded on read (not stored) so it always reflects the latest cached
+  // analysis tier and sector board; null while the technical payload
+  // has not landed yet.
+  recommendation: recommendationPayload.nullable().default(null),
 });
 type Detail = z.infer<typeof detailResponse>;
 
@@ -450,6 +578,422 @@ function listTier(
   };
 }
 
+// ---- 稳健推荐与依据 grading ----
+// Backtest calibration (technical_analysis skill, 2026-12-15; 20 stocks,
+// ~5 years): confirmation entry （跌破布林下轨后 5 日内收回轨内） 20-day
+// win 52% / +1.57%; adding 低于 MA60 超 10% lifts it to 60% / +3.01%;
+// adding MACD 柱转强 to 61% / +3.31%. 高9后 5 日平均 -0.92% （高9+上轨
+// -1.02%); 零轴上死叉后多数下跌 （胜率仅 38-41%); 多头排列中金叉追高
+// 20 日 -2.38% / 胜 33%，必须回避. Volume-ratio and RSI filters tested
+// useless or harmful, so 量价 is shown as reference only, never a
+// grading condition. The grade is deliberately stingy: partial setups
+// are 等待确认/观望 with the missing conditions and trigger prices
+// spelled out, never rounded up to a recommendation.
+const BACKTEST_NOTE =
+  "回测依据（20 只股票近 5 年，technical_analysis 校准）：跌破布林下轨后收回轨内确认入场，20 日胜率 52%、平均 +1.57%；叠加低于 MA60 超 10% 后胜率 60%、+3.01%；再叠加 MACD 柱转强胜率 61%、+3.31%。高9 后 5 日平均 -0.92%；多头排列中金叉追高 20 日 -2.38%、胜率仅 33%，须回避。胜率不是保证，样本期以震荡市为主。";
+const RECOMMENDATION_DISCLAIMER =
+  "稳健分级宁缺毋滥：五项条件全满足才给「可分批关注」，信号稀少是正常的，多数时间应是等待或观望。技术面只管择时，消息面定性、估值定贵贱；盘中最后一根 K 线未收盘，收盘后信号可能变化。仅供参考，不构成投资建议。";
+
+// Major-negative notice screen for the last 5 calendar days. Keyword
+// based and deliberately over-inclusive （减持/质押/亏损类标题一律先拦）:
+// a false block only delays a signal, a missed 利空 breaks the whole
+// premise. Titles are shown verbatim so the user can judge.
+const NOTICE_RISK_KEYWORDS = [
+  "立案",
+  "调查",
+  "处罚",
+  "警示函",
+  "监管函",
+  "退市",
+  "停牌",
+  "预亏",
+  "亏损",
+  "业绩预减",
+  "净利润下降",
+  "大幅下降",
+  "下滑",
+  "减持",
+  "质押",
+  "冻结",
+  "诉讼",
+  "仲裁",
+  "违约",
+  "逾期",
+  "商誉减值",
+  "计提减值",
+  "资产减值",
+  "风险提示",
+  "终止上市",
+];
+
+function fmt2(value: number | null): string {
+  return value === null ? "--" : value.toFixed(2);
+}
+function fmt3(value: number | null): string {
+  return value === null ? "--" : value.toFixed(3);
+}
+function fmtSignedPct(value: number | null): string {
+  if (value === null) return "--";
+  return `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
+}
+
+type SectorBoardData = z.infer<typeof sectorBoardPayload>;
+
+interface RecommendationContext {
+  tier: ValuationTier | null;
+  tierSource: "analysis" | "preliminary" | null;
+  tierBasis: string;
+  // Concepts/industry from the cached analysis profile, for matching a
+  // tile on the hot-sector board; empty before an analysis exists.
+  sectorNames: string[];
+  board: (SectorBoardData & { fetchedAt: string }) | null;
+}
+
+function sectorBasis(ctx: RecommendationContext): {
+  value: string;
+  detail: string;
+} {
+  const board = ctx.board;
+  if (!board || board.aShare.items.length === 0) {
+    return {
+      value: "板块数据暂缺",
+      detail:
+        "热门板块涨跌尚未取到（主页板块模块刷新后这里会带上）；板块强弱只作背景参考，不参与分级条件。",
+    };
+  }
+  const items = board.aShare.items.filter((i) => i.changePct !== null);
+  const dateNote = board.aShare.tradeDate
+    ? `A股热门板块 ${board.aShare.tradeDate} 涨跌`
+    : "A股热门板块上一交易日涨跌";
+  const strip = (s: string) =>
+    s.replace(/（行业）|\(.*?\)|概念|行业|板块/g, "").trim();
+  const matched = items.find((item) =>
+    ctx.sectorNames.some((name) => {
+      const a = strip(name);
+      const b = strip(item.indexName);
+      const c = strip(item.name);
+      return (
+        a.length >= 2 &&
+        (a.includes(b) || b.includes(a) || a.includes(c) || c.includes(a))
+      );
+    }),
+  );
+  if (matched) {
+    return {
+      value: `${matched.name}（${matched.indexName}）${fmtSignedPct(matched.changePct)}`,
+      detail: `${dateNote}，与本股所属概念/行业匹配。板块强弱只作背景：板块大跌时超卖信号要更谨慎，板块转强也不能替代个股五项条件。`,
+    };
+  }
+  const sorted = [...items].sort(
+    (a, b) => (b.changePct ?? 0) - (a.changePct ?? 0),
+  );
+  const leader = sorted[0];
+  const laggard = sorted[sorted.length - 1];
+  const context =
+    leader && laggard
+      ? `领涨 ${leader.name} ${fmtSignedPct(leader.changePct)}，领跌 ${laggard.name} ${fmtSignedPct(laggard.changePct)}`
+      : "暂无涨跌数据";
+  return {
+    value: context,
+    detail:
+      ctx.sectorNames.length > 0
+        ? `${dateNote}；本股所属行业/概念（${ctx.sectorNames.slice(0, 3).join("、")}）不在热门板块名单内，未硬凑匹配，只列市场领涨领跌作背景，不参与分级。`
+        : `${dateNote}；尚未生成 Muse 分析、未匹配到所属板块，只列市场领涨领跌作背景，不参与分级。`,
+  };
+}
+
+function computeRecommendation(
+  technical: Technical | null,
+  assetType: string,
+  ctx: RecommendationContext,
+): Recommendation | null {
+  if (!technical) return null;
+  const isEtf = assetType === "fund-etf";
+  if (technical.error || technical.close === null) {
+    return {
+      grade: "观望",
+      summary: `技术指标计算失败：${technical.error ?? "日K数据不足"}。没有真实指标就不给推荐，点上方「刷新」重试。`,
+      satisfiedCount: 0,
+      totalConditions: 5,
+      missing: ["技术指标未取到，先刷新数据再看分级"],
+      basis: [],
+      notices: [],
+      backtestNote: BACKTEST_NOTE,
+      disclaimer: RECOMMENDATION_DISCLAIMER,
+      asOf: technical.date,
+    };
+  }
+  const t = technical;
+  const close = t.close;
+  const bb = t.bollinger;
+  const macd = t.macd;
+  const nine = t.nineTurn;
+
+  // Notices in the last 5 calendar days (Asia/Shanghai dates).
+  const todayKey = cstDateKey(new Date());
+  const cutoff = new Date(`${todayKey}T00:00:00+08:00`);
+  cutoff.setDate(cutoff.getDate() - 4);
+  const cutoffKey = cstDateKey(cutoff);
+  const recentNotices = t.notices.items
+    .filter((n) => n.date !== null && n.date >= cutoffKey && n.date <= todayKey)
+    .map((n) => ({
+      title: n.title,
+      date: n.date,
+      flagged: NOTICE_RISK_KEYWORDS.some((k) => n.title.includes(k)),
+    }));
+  const flaggedNotices = recentNotices.filter((n) => n.flagged);
+
+  // The five conservative conditions.
+  const cReclaim = bb.reclaim;
+  const cDeep =
+    t.deviationMa60Pct !== null && t.deviationMa60Pct < -10;
+  const cMacd =
+    macd.hist !== null && macd.histPrev !== null && macd.hist > macd.histPrev;
+  const cNotices =
+    t.notices.applicable && !t.notices.error && flaggedNotices.length === 0;
+  const cTier = ctx.tier === "低估" || ctx.tier === "合理";
+  const conditions = [cReclaim, cDeep, cMacd, cNotices, cTier];
+  const satisfied = conditions.filter(Boolean).length;
+
+  // Warnings override any buy setup.
+  const warnNine =
+    nine.last9Type === "高9" &&
+    nine.last9TradingDaysAgo !== null &&
+    nine.last9TradingDaysAgo <= 5;
+  const warnCross =
+    macd.lastCrossType === "死叉" &&
+    macd.lastCrossTradingDaysAgo !== null &&
+    macd.lastCrossTradingDaysAgo <= 5 &&
+    macd.lastCrossDif !== null &&
+    macd.lastCrossDif > 0;
+  const atUpperBand = bb.pctB !== null && bb.pctB >= 80;
+
+  const deepTrigger =
+    t.ma60 !== null ? t.ma60 * 0.9 : null;
+  const missing: string[] = [];
+  if (!cReclaim) {
+    missing.push(
+      bb.belowLower
+        ? `等收盘收回布林下轨 ${fmt2(bb.lower)} 元上方确认（当前收盘 ${fmt2(close)} 元仍在轨下，跌破后 5 个交易日内收回才算确认，下轨每日变动）`
+        : `尚未出现确认信号：需先跌破布林下轨（当前 ${fmt2(bb.lower)} 元）、再在 5 个交易日内收盘收回轨内`,
+    );
+  }
+  if (!cDeep) {
+    missing.push(
+      `股价需低于 MA60 超 10%，即约 ${fmt2(deepTrigger)} 元以下（MA60 ${fmt2(t.ma60)} 元，当前偏离 ${fmtSignedPct(t.deviationMa60Pct)}）`,
+    );
+  }
+  if (!cMacd) {
+    missing.push(
+      `等 MACD 柱转强（今日柱 ${fmt3(macd.hist)}，前日 ${fmt3(macd.histPrev)}，尚未转强）`,
+    );
+  }
+  if (!cNotices) {
+    if (!t.notices.applicable) {
+      missing.push("ETF 不适用个股公告筛选，稳健分级不给「可分批关注」");
+    } else if (t.notices.error) {
+      missing.push(`近 5 日公告获取失败（${t.notices.error}），消息面未核实前不给分批关注`);
+    } else {
+      missing.push(
+        `近 5 日公告有需警惕事项，先核实再考虑：${flaggedNotices.map((n) => n.title).join("；")}`,
+      );
+    }
+  }
+  if (!cTier) {
+    missing.push(
+      isEtf
+        ? "ETF 估值档位不适用，稳健分级不给「可分批关注」"
+        : ctx.tier
+          ? `估值档位为「${ctx.tier}」，不在低估/合理范围，先等估值回落或盈利兑现`
+          : "估值档位暂无法判断（PE 为负或数据缺失），生成 Muse 分析核实后再看",
+    );
+  }
+
+  let grade: Recommendation["grade"];
+  if (warnNine || warnCross) {
+    grade = "谨慎/减仓警示";
+  } else if (satisfied === 5) {
+    grade = "可分批关注";
+  } else if (
+    cReclaim ||
+    bb.belowLower ||
+    [cReclaim, cDeep, cMacd].filter(Boolean).length >= 2 ||
+    (cDeep && bb.pctB !== null && bb.pctB <= 20)
+  ) {
+    grade = "等待确认";
+  } else {
+    grade = "观望";
+  }
+
+  const warnReasons: string[] = [];
+  if (warnNine) {
+    warnReasons.push(
+      `神奇九转高9（${nine.last9Date ?? ""}）${atUpperBand ? "且贴布林上轨" : ""}`,
+    );
+  }
+  if (warnCross) {
+    warnReasons.push(`MACD 零轴上死叉（${macd.lastCrossDate ?? ""}）`);
+  }
+  const summary =
+    grade === "谨慎/减仓警示"
+      ? `出现${warnReasons.join(" + ")}警示，优先防回调、不追高；已有仓位按减仓警示对待，而不是加仓信号。五项买入条件满足 ${satisfied}/5。`
+      : grade === "可分批关注"
+        ? "五项稳健条件全部满足：下轨收回确认 + 低于 MA60 超 10% + MACD 柱转强 + 近 5 日公告无重大利空 + 估值低估/合理。信号稀少，分批而非一次买满；收盘再跌破布林下轨则确认失效，需重新评估。"
+        : grade === "等待确认"
+          ? `买点正在形成但条件未齐（满足 ${satisfied}/5），还差：${missing.join("；")}。条件未齐前不硬凑推荐。`
+          : `稳健买点未形成（只满足 ${satisfied}/5），宁缺毋滥，继续观望。触发参考：${missing.join("；")}。`;
+
+  const maArrangement =
+    t.ma5 !== null && t.ma10 !== null && t.ma20 !== null && t.ma60 !== null
+      ? t.ma5 > t.ma10 && t.ma10 > t.ma20 && t.ma20 > t.ma60
+        ? "多头排列（MA5>10>20>60）"
+        : t.ma5 < t.ma10 && t.ma10 < t.ma20 && t.ma20 < t.ma60
+          ? "空头排列（MA5<10<20<60）"
+          : "均线交织，无明确排列"
+      : "均线数据不足";
+  const chaseWarning =
+    maArrangement.startsWith("多头") &&
+    macd.lastCrossType === "金叉" &&
+    macd.lastCrossTradingDaysAgo !== null &&
+    macd.lastCrossTradingDaysAgo <= 5;
+  const sector = sectorBasis(ctx);
+
+  const basis: Recommendation["basis"] = [
+    {
+      label: "布林下轨确认（核心买点）",
+      status: cReclaim ? "满足" : "未满足",
+      value: `上轨 ${fmt2(bb.upper)} · 中轨 ${fmt2(bb.mid)} · 下轨 ${fmt2(bb.lower)} 元，%B ${bb.pctB === null ? "--" : bb.pctB.toFixed(1)}`,
+      detail: cReclaim
+        ? `${bb.breakDate ?? ""} 跌破下轨、${bb.reclaimDate ?? ""} 收盘收回轨内确认（${bb.reclaimTradingDaysAgo === 0 ? "今日确认" : `${bb.reclaimTradingDaysAgo} 个交易日前确认`}）。回测：确认入场 20 日胜率 52%、+1.57%，优于跌破当日接飞刀。`
+        : bb.belowLower
+          ? `收盘 ${fmt2(close)} 元仍在下轨下方，属接飞刀区：回测要求跌破后 5 个交易日内收回轨内才确认，未收回前不算买点。`
+          : `未出现跌破下轨后收回的确认信号。回测：确认入场 20 日胜率 52%、+1.57%；没有确认就不硬凑。`,
+    },
+    {
+      label: "深偏离 MA60（最强过滤）",
+      status: cDeep ? "满足" : "未满足",
+      value: `现价 ${fmt2(close)} 元，MA60 ${fmt2(t.ma60)} 元，偏离 ${fmtSignedPct(t.deviationMa60Pct)}`,
+      detail: cDeep
+        ? "低于 MA60 超 10%，满足深偏离过滤。回测：确认入场叠加深偏离胜率 60%、20 日 +3.01%。"
+        : `未低于 MA60 超 10%（触发价约 ${fmt2(deepTrigger)} 元）。回测：叠加深偏离后胜率才从 52% 升到 60%，没到位置不提前下手。`,
+    },
+    {
+      label: "MACD 动能",
+      status: warnCross ? "警示" : cMacd ? "满足" : "未满足",
+      value: `DIF ${fmt3(macd.dif)} · DEA ${fmt3(macd.dea)} · 柱 ${fmt3(macd.hist)}（前日 ${fmt3(macd.histPrev)}），零轴${macd.zeroAxis ?? "--"}${macd.lastCrossType ? `，最近${macd.lastCrossType} ${macd.lastCrossDate ?? ""}` : ""}`,
+      detail: warnCross
+        ? "零轴上死叉后多数下跌（回测胜率仅 38-41%），按减仓警示处理，压过任何超卖信号。"
+        : cMacd
+          ? "MACD 柱较前日转强。回测：确认入场 + 深偏离再叠加柱转强，胜率 61%、20 日 +3.31%。MACD 金叉本身约等于抛硬币，这里只用柱体方向做过滤。"
+          : "MACD 柱尚未转强。回测：叠加柱转强后胜率 61%，未转强时宁可等一天确认。",
+    },
+    {
+      label: "神奇九转",
+      status: warnNine ? "警示" : "参考",
+      value: `当前${nine.buyCount > 0 ? `低${nine.buyCount}` : nine.sellCount > 0 ? `高${nine.sellCount}` : "无计数"}${nine.last9Type ? `，最近完成 ${nine.last9Type}（${nine.last9Date ?? ""}）` : ""}`,
+      detail: warnNine
+        ? `高9 后 5 日平均 -0.92%${atUpperBand ? "，高9 贴上轨为 -1.02%" : ""}，短线防回调。`
+        : nine.last9Type === "低9" &&
+            nine.last9TradingDaysAgo !== null &&
+            nine.last9TradingDaysAgo <= 5
+          ? "近期出现低9，但回测显示低9 单独用无效，必须叠加下轨确认或深偏离，不单独作为买点。"
+          : "九转只作参考：低9 单独无效、高9 是警示，计数未到 9 不构成信号。",
+    },
+    {
+      label: "量价（仅参考，不作条件）",
+      status: "参考",
+      value: `量比 ${t.volume.volRatio === null ? "--" : t.volume.volRatio.toFixed(2)}（对前 5 日均量），近 5 日量能较前 5 日 ${fmtSignedPct(t.volume.vol5dVsPrev5dPct)}`,
+      detail:
+        "回测显示量比过滤无效甚至有害（跌破下轨 + 地量反而 -0.85%），所以量价只展示、不参与分级，避免过拟合。放量金叉在回测中是诱多（-1.75%），不是确认。",
+    },
+    {
+      label: "均线位置与 60 日高点",
+      status: chaseWarning ? "警示" : "参考",
+      value: `MA5 ${fmt2(t.ma5)} · MA10 ${fmt2(t.ma10)} · MA20 ${fmt2(t.ma20)} · MA60 ${fmt2(t.ma60)} · MA120 ${fmt2(t.ma120)} 元；距 60 日高点 ${fmtSignedPct(t.dist60dHighPct)}（高 ${fmt2(t.high60)} / 低 ${fmt2(t.low60)} 元）`,
+      detail: chaseWarning
+        ? `${maArrangement}且近期金叉：回测多头排列金叉追高 20 日 -2.38%、胜率 33%，须回避追高。`
+        : `${maArrangement}。距 60 日高点跌幅越大、超卖信号在回测中越有效（跌超 20% 胜率 57%），但只作背景，深偏离以 MA60 为准。`,
+    },
+    {
+      label: "消息面：近 5 日公告",
+      status: !t.notices.applicable
+        ? "参考"
+        : t.notices.error
+          ? "未知"
+          : cNotices
+            ? "满足"
+            : "未满足",
+      value: !t.notices.applicable
+        ? "ETF 不适用个股公告筛选"
+        : t.notices.error
+          ? `公告获取失败：${t.notices.error}`
+          : recentNotices.length === 0
+            ? "近 5 日无新公告"
+            : `近 5 日 ${recentNotices.length} 条公告${flaggedNotices.length > 0 ? `，其中 ${flaggedNotices.length} 条命中利空关键词` : "，未命中重大利空关键词"}`,
+      detail: !t.notices.applicable
+        ? "ETF 看跟踪指数与溢价，个股公告口径不适用，因此稳健分级不给分批关注。"
+        : t.notices.error
+          ? "消息面未核实前不给分批关注：技术超卖 + 重大利空时指标失效，必须先排除。"
+          : flaggedNotices.length > 0
+            ? "命中立案/处罚/减持/质押/亏损等关键词（宁可误拦）：技术信号再好也要先核实公告原文，确认不是重大利空再谈。"
+            : "关键词筛选未发现立案、处罚、减持、质押、业绩变脸等重大利空标题；筛选可能漏检，重大事项仍以公告原文为准。",
+    },
+    {
+      label: "板块强弱（背景）",
+      status: "参考",
+      value: sector.value,
+      detail: sector.detail,
+    },
+    {
+      label: "估值档位",
+      status: isEtf ? "参考" : cTier ? "满足" : ctx.tier ? "未满足" : "未知",
+      value: isEtf
+        ? "ETF 不适用个股估值档位"
+        : ctx.tier
+          ? `${ctx.tier}（${ctx.tierSource === "analysis" ? "Muse 分析判断" : "初步判断，分析生成后以分析档位为准"}）`
+          : "暂无法判断",
+      detail: isEtf
+        ? "ETF 贵贱看跟踪指数估值与场内溢价，个股档位口径不适用。"
+        : `${ctx.tierBasis || "档位依据见上方估值区。"}稳健分级只接受低估/合理：技术超卖但估值偏高/高估时不给分批关注。`,
+    },
+  ];
+
+  return {
+    grade,
+    summary,
+    satisfiedCount: satisfied,
+    totalConditions: 5,
+    missing: grade === "可分批关注" ? [] : missing,
+    basis,
+    notices: recentNotices,
+    backtestNote: BACKTEST_NOTE,
+    disclaimer: RECOMMENDATION_DISCLAIMER,
+    asOf: t.date,
+  };
+}
+
+// Latest 归母净利润同比增速 from a detail payload's financial
+// indicators, for the preliminary valuation tier.
+function profitGrowthFromDetail(
+  payload: z.infer<typeof detailPayload>,
+): number | null {
+  let growth: number | null = null;
+  for (const ability of payload.financial.abilities) {
+    for (const indicator of ability.indicators) {
+      if (
+        (indicator.indexId ===
+          "calculate_parent_holder_net_profit_yoy_growth_ratio" ||
+          indicator.indexId === "net_profit_yoy_growth_ratio") &&
+        indicator.value !== null
+      ) {
+        const value = Number.parseFloat(indicator.value);
+        if (Number.isFinite(value)) growth = value;
+      }
+    }
+  }
+  return growth;
+}
+
 export const Actions = {
   getHome: defineAction({
     description:
@@ -637,7 +1181,7 @@ export const Actions = {
 
   getStockDetail: defineAction({
     description:
-      "Returns quote snapshot, 1-year daily bars, valuation and financial indicators for one A-share stock from 同花顺. Serves the 10-minute cache unless force is set; otherwise starts a background fetch job to poll with getJob, returning any stale cache meanwhile.",
+      "Returns quote snapshot, 1-year daily bars, valuation, financial indicators and the conservative 稳健推荐与依据 module for one A-share stock from 同花顺: technical indicators (MACD, Bollinger with lower-band reclaim confirmation, 神奇九转, volume ratio, MA5/10/20/60/120, deviation from MA60, distance from the 60-day high) computed from forward-adjusted daily bars, graded 可分批关注 only when reclaim + deep deviation + MACD histogram strengthening + no major-negative notices in 5 days + valuation tier 低估/合理 all hold （高9/零轴上死叉 override to 谨慎/减仓警示）, with every basis item and backtest evidence spelled out. Serves the 10-minute cache unless force is set; otherwise starts a background fetch job to poll with getJob, returning any stale cache meanwhile.",
     request: stockRef.extend({ force: z.boolean().default(false) }),
     response: z.object({
       status: jobStatus,
@@ -655,21 +1199,95 @@ export const Actions = {
         assetType: args.assetType,
       };
       await touchStock(ctx, ref, true);
-      const cached = await db
-        .select()
-        .from(schema.detailCache)
-        .where(eq(schema.detailCache.thscode, ref.thscode))
-        .limit(1);
+      const [cached, analysisRows, boardRows] = await Promise.all([
+        db
+          .select()
+          .from(schema.detailCache)
+          .where(eq(schema.detailCache.thscode, ref.thscode))
+          .limit(1),
+        db
+          .select()
+          .from(schema.analyses)
+          .where(eq(schema.analyses.thscode, ref.thscode))
+          .limit(1),
+        db
+          .select()
+          .from(schema.sectorBoards)
+          .orderBy(desc(schema.sectorBoards.id))
+          .limit(1),
+      ]);
       const hit = cached[0];
-      const cachedDetail: Detail | null = hit
+      const payload = hit
+        ? detailPayload.parse(JSON.parse(hit.payload))
+        : null;
+      // Valuation tier for the grading: cached Muse analysis wins, else
+      // the preliminary PE/PB/PEG tier from this detail payload — the
+      // same judgment the detail page banner shows.
+      let tier: ValuationTier | null = null;
+      let tierSource: "analysis" | "preliminary" | null = null;
+      let tierBasis = "";
+      let sectorNames: string[] = [];
+      const analysisHit = analysisRows[0];
+      if (analysisHit) {
+        const parsed = analysisPayload.safeParse(
+          JSON.parse(analysisHit.payload),
+        );
+        if (parsed.success) {
+          tier =
+            parsed.data.valuationTier ??
+            tierFromText(parsed.data.valuation) ??
+            tierFromText(parsed.data.verdict);
+          if (tier) tierSource = "analysis";
+          tierBasis = parsed.data.valuationBasis;
+          const sector = parsed.data.profile?.sector;
+          if (sector) {
+            sectorNames = [
+              sector.industry,
+              sector.sectorName,
+              ...sector.concepts,
+            ].filter((s) => s.trim().length > 0);
+          }
+        }
+      }
+      if (!tier && payload && ref.assetType !== "fund-etf") {
+        tier = preliminaryTier(
+          payload.valuation.item?.peTtm ?? null,
+          payload.valuation.item?.peMrq ?? null,
+          payload.valuation.item?.pbMrq ?? null,
+          profitGrowthFromDetail(payload),
+        );
+        if (tier) {
+          tierSource = "preliminary";
+          tierBasis = `初步档位按 PE/PB 与盈利增速（PEG 校准）判断，PE(TTM) ${fmt2(payload.valuation.item?.peTtm ?? null)} 倍、PB ${fmt2(payload.valuation.item?.pbMrq ?? null)} 倍，缺板块对比，生成 Muse 分析后以分析档位为准。`;
+        }
+      }
+      if (ref.assetType === "fund-etf") {
+        tier = "不适用";
+        tierSource = null;
+      }
+      const boardHit = boardRows[0];
+      const board = boardHit
         ? {
-            ...detailPayload.parse(JSON.parse(hit.payload)),
-            fetchedAt: hit.fetchedAt.toISOString(),
-            fromCache: true,
+            ...sectorBoardPayload.parse(JSON.parse(boardHit.payload)),
+            fetchedAt: boardHit.fetchedAt.toISOString(),
           }
         : null;
+      const cachedDetail: Detail | null =
+        hit && payload
+          ? {
+              ...payload,
+              fetchedAt: hit.fetchedAt.toISOString(),
+              fromCache: true,
+              recommendation: computeRecommendation(
+                payload.technical,
+                ref.assetType,
+                { tier, tierSource, tierBasis, sectorNames, board },
+              ),
+            }
+          : null;
       if (
         hit &&
+        payload?.technical &&
         !args.force &&
         Date.now() - hit.fetchedAt.getTime() < DETAIL_CACHE_MS
       ) {
@@ -1937,7 +2555,7 @@ function taskPreamble(jobId: number, saveAction: string, what: string): string {
     `1. 把下面整段 Python 脚本原样写入 /tmp/ge-gu-job-${jobId}.py（不要改动脚本内容）。`,
     `2. 运行：python3 /tmp/ge-gu-job-${jobId}.py`,
     `3. 脚本会把结果 JSON 写到 /tmp/ge-gu-job-${jobId}.json。运行成功后，调用空间 ge-gu-cha-xun 的 ${saveAction} 动作，参数为 {"jobId": ${jobId}, "payloadFile": {"$file": "/tmp/ge-gu-job-${jobId}.json"}}。`,
-    "4. 如果脚本运行失败（非零退出），把 stderr 的关键信息作为 error 写进同一个 JSON 文件（格式 {\"error\": \"...\"}，detail 任务则四个板块的 error 都填这个信息、其余字段填空），然后照常调用保存动作，不要重试超过一次。",
+    "4. 如果脚本运行失败（非零退出），把 stderr 的关键信息作为 error 写进同一个 JSON 文件（格式 {\"error\": \"...\"}，detail 任务则各板块（snapshot/history/valuation/financial/technical）的 error 都填这个信息、其余字段填空），然后照常调用保存动作，不要重试超过一次。",
     "5. 保存动作调用完就结束，不要在聊天里汇报行情内容。",
     "",
     "脚本如下：",
@@ -2058,7 +2676,11 @@ print("saved", OUT)
 
 function detailTaskMessage(jobId: number, ref: StockRef): string {
   const now = Date.now();
-  const start = now - 366 * 24 * 60 * 60 * 1000;
+  // 400 calendar days of forward-adjusted daily bars: the chart shows
+  // the last 366, the technical indicators use all of it (same window
+  // and formulas as technical_analysis/scripts/ta.py).
+  const start = now - 400 * 24 * 60 * 60 * 1000;
+  const chartStart = now - 366 * 24 * 60 * 60 * 1000;
   const reports = reportCandidates();
   const script = `${PY_COMMON}
 REF = ${JSON.stringify(ref)}
@@ -2086,11 +2708,21 @@ def snapshot():
         "turnover": it.get("turnover"),
     }}
 
+_bars_cache = {}
+
+def fetch_bars():
+    if "items" not in _bars_cache:
+        if IS_ETF:
+            data = call("/api/fund/market/historical?thscode=%s&interval=1d&start=%d&end=%d" % (CODE, ${start}, ${now}))
+        else:
+            data = call("/api/a-share/prices/historical?thscode=%s&interval=1d&start=%d&end=%d&adjust=forward" % (CODE, ${start}, ${now}))
+        items = sorted(data.get("item") or [], key=lambda b: b.get("date_ms") or 0)
+        _bars_cache["items"] = items
+        _bars_cache["timestamp"] = data.get("timestamp")
+    return _bars_cache["timestamp"], _bars_cache["items"]
+
 def history():
-    if IS_ETF:
-        data = call("/api/fund/market/historical?thscode=%s&interval=1d&start=%d&end=%d" % (CODE, ${start}, ${now}))
-    else:
-        data = call("/api/a-share/prices/historical?thscode=%s&interval=1d&start=%d&end=%d&adjust=forward" % (CODE, ${start}, ${now}))
+    timestamp, items = fetch_bars()
     bars = [{
         "dateMs": b.get("date_ms"),
         "open": b.get("open_price"),
@@ -2099,8 +2731,164 @@ def history():
         "close": b.get("close_price"),
         "volume": b.get("volume"),
         "turnover": b.get("turnover"),
-    } for b in (data.get("item") or [])]
-    return {"timestamp": data.get("timestamp"), "bars": bars}
+    } for b in items if (b.get("date_ms") or 0) >= ${chartStart}]
+    return {"timestamp": timestamp, "bars": bars}
+
+# Technical indicators, formulas identical to
+# ~/workspace/custom-skills/technical_analysis/scripts/ta.py (MACD
+# 12/26/9 EMA seeded with first close, Bollinger 20/2 population SD,
+# TD sequential close vs 4 days ago, volume ratio vs prior 5 days
+# excluding today), plus the backtest events: lower-band break and
+# reclaim within 5 trading days, MA60 deviation, 60-day high distance.
+EMPTY_TECH = {
+    "date": None, "close": None, "bars": 0,
+    "ma5": None, "ma10": None, "ma20": None, "ma60": None, "ma120": None,
+    "deviationMa60Pct": None, "dist60dHighPct": None,
+    "high60": None, "low60": None, "chg5dPct": None, "chg20dPct": None,
+    "macd": {"dif": None, "dea": None, "hist": None, "histPrev": None,
+             "zeroAxis": None, "lastCrossType": None, "lastCrossDate": None,
+             "lastCrossTradingDaysAgo": None, "lastCrossDif": None},
+    "bollinger": {"upper": None, "mid": None, "lower": None,
+                  "bandwidthPct": None, "pctB": None, "belowLower": False,
+                  "reclaim": False, "breakDate": None, "reclaimDate": None,
+                  "reclaimTradingDaysAgo": None},
+    "nineTurn": {"buyCount": 0, "sellCount": 0, "last9Type": None,
+                 "last9Date": None, "last9TradingDaysAgo": None},
+    "volume": {"volRatio": None, "vol5dVsPrev5dPct": None},
+    "notices": {"error": None, "applicable": True, "items": []},
+}
+
+def technical():
+    import datetime
+    _ts, items = fetch_bars()
+    bars = [b for b in items if b.get("close_price") is not None]
+    if len(bars) < 30:
+        raise RuntimeError("日K数据不足 30 根，无法计算技术指标")
+    close = [b["close_price"] for b in bars]
+    vol = [b.get("volume") or 0 for b in bars]
+    cst = datetime.timezone(datetime.timedelta(hours=8))
+    dates = [datetime.datetime.fromtimestamp(b["date_ms"] / 1000, cst).strftime("%Y-%m-%d") for b in bars]
+    n = len(close)
+    def ema(vals, period):
+        k = 2 / (period + 1)
+        out = [vals[0]]
+        for v in vals[1:]:
+            out.append(v * k + out[-1] * (1 - k))
+        return out
+    def sma(vals, period):
+        return [sum(vals[i - period + 1:i + 1]) / period if i >= period - 1 else None for i in range(len(vals))]
+    dif = [a - b for a, b in zip(ema(close, 12), ema(close, 26))]
+    dea = ema(dif, 9)
+    hist = [(a - b) * 2 for a, b in zip(dif, dea)]
+    cross_type = cross_date = None
+    cross_ago = cross_dif = None
+    for i in range(n - 1, 0, -1):
+        if dif[i - 1] <= dea[i - 1] and dif[i] > dea[i]:
+            cross_type, cross_date, cross_ago, cross_dif = "金叉", dates[i], n - 1 - i, round(dif[i], 3)
+            break
+        if dif[i - 1] >= dea[i - 1] and dif[i] < dea[i]:
+            cross_type, cross_date, cross_ago, cross_dif = "死叉", dates[i], n - 1 - i, round(dif[i], 3)
+            break
+    ma20 = sma(close, 20)
+    def sd(vals):
+        m = sum(vals) / len(vals)
+        return (sum((x - m) ** 2 for x in vals) / len(vals)) ** 0.5
+    upper = [ma20[i] + 2 * sd(close[i - 19:i + 1]) if ma20[i] else None for i in range(n)]
+    lower = [ma20[i] - 2 * sd(close[i - 19:i + 1]) if ma20[i] else None for i in range(n)]
+    below = [lower[i] is not None and close[i] < lower[i] for i in range(n)]
+    # Confirmation entry: first close back inside the band after a
+    # below-band streak that started within the prior 5 trading days;
+    # counts only when the reclaim is within the last 5 trading days
+    # and price is still inside.
+    reclaim = False
+    break_date = reclaim_date = None
+    reclaim_ago = None
+    if not below[-1]:
+        for r in range(n - 1, max(0, n - 6), -1):
+            if below[r - 1] and not below[r]:
+                s = r - 1
+                while s > 0 and below[s - 1]:
+                    s -= 1
+                if r - s <= 5:
+                    reclaim = True
+                    break_date, reclaim_date, reclaim_ago = dates[s], dates[r], n - 1 - r
+                break
+    buy = sell = 0
+    seq = []
+    for i in range(n):
+        if i >= 4 and close[i] < close[i - 4]:
+            buy += 1
+            sell = 0
+        elif i >= 4 and close[i] > close[i - 4]:
+            sell += 1
+            buy = 0
+        else:
+            buy = sell = 0
+        seq.append((buy, sell))
+    last9_type = last9_date = None
+    last9_ago = None
+    for i in range(n - 1, -1, -1):
+        if seq[i][0] == 9:
+            last9_type, last9_date, last9_ago = "低9", dates[i], n - 1 - i
+            break
+        if seq[i][1] == 9:
+            last9_type, last9_date, last9_ago = "高9", dates[i], n - 1 - i
+            break
+    vol_ma5 = sum(vol[-6:-1]) / 5 if n >= 6 else 0
+    mas = {}
+    for period in (5, 10, 20, 60, 120):
+        series = sma(close, period)
+        mas[period] = round(series[-1], 2) if series[-1] is not None else None
+    high60 = max(b["high_price"] for b in bars[-60:] if b.get("high_price") is not None)
+    low60 = min(b["low_price"] for b in bars[-60:] if b.get("low_price") is not None)
+    def chg(days):
+        if n > days and close[-1 - days]:
+            return round((close[-1] / close[-1 - days] - 1) * 100, 2)
+        return None
+    notices = {"error": None, "applicable": not IS_ETF, "items": []}
+    if not IS_ETF:
+        try:
+            data = call("/api/news/notice/list?thscode=%s&ctime=0&limit=10&classify=all" % CODE)
+            notices["items"] = [{"title": i.get("title") or "", "date": i.get("date")} for i in (data.get("items") or [])]
+        except Exception as e:
+            notices["error"] = str(e)
+    return {
+        "date": dates[-1], "close": close[-1], "bars": n,
+        "ma5": mas[5], "ma10": mas[10], "ma20": mas[20],
+        "ma60": mas[60], "ma120": mas[120],
+        "deviationMa60Pct": round((close[-1] / mas[60] - 1) * 100, 2) if mas[60] else None,
+        "dist60dHighPct": round((close[-1] / high60 - 1) * 100, 2) if high60 else None,
+        "high60": high60, "low60": low60,
+        "chg5dPct": chg(5), "chg20dPct": chg(20),
+        "macd": {
+            "dif": round(dif[-1], 3), "dea": round(dea[-1], 3),
+            "hist": round(hist[-1], 3), "histPrev": round(hist[-2], 3),
+            "zeroAxis": "上方" if dif[-1] > 0 else "下方",
+            "lastCrossType": cross_type, "lastCrossDate": cross_date,
+            "lastCrossTradingDaysAgo": cross_ago, "lastCrossDif": cross_dif,
+        },
+        "bollinger": {
+            "upper": round(upper[-1], 2) if upper[-1] is not None else None,
+            "mid": round(ma20[-1], 2) if ma20[-1] is not None else None,
+            "lower": round(lower[-1], 2) if lower[-1] is not None else None,
+            "bandwidthPct": round((upper[-1] - lower[-1]) / ma20[-1] * 100, 2) if ma20[-1] else None,
+            "pctB": round((close[-1] - lower[-1]) / (upper[-1] - lower[-1]) * 100, 1) if upper[-1] is not None and upper[-1] != lower[-1] else None,
+            "belowLower": below[-1],
+            "reclaim": reclaim,
+            "breakDate": break_date, "reclaimDate": reclaim_date,
+            "reclaimTradingDaysAgo": reclaim_ago,
+        },
+        "nineTurn": {
+            "buyCount": seq[-1][0], "sellCount": seq[-1][1],
+            "last9Type": last9_type, "last9Date": last9_date,
+            "last9TradingDaysAgo": last9_ago,
+        },
+        "volume": {
+            "volRatio": round(vol[-1] / vol_ma5, 2) if vol_ma5 else None,
+            "vol5dVsPrev5dPct": round((sum(vol[-5:]) / sum(vol[-10:-5]) - 1) * 100, 1) if n >= 10 and sum(vol[-10:-5]) else None,
+        },
+        "notices": notices,
+    }
 
 def valuation():
     if IS_ETF:
@@ -2150,6 +2938,7 @@ payload = {
     "name": REF["name"],
     "exchange": REF["exchange"],
     "assetType": REF.get("assetType") or "a-share",
+    "technical": section(technical, EMPTY_TECH),
     "snapshot": section(snapshot, {"timestamp": None, "item": None}),
     "history": section(history, {"timestamp": None, "bars": []}),
     "valuation": section(valuation, {"timestamp": None, "item": None}),
@@ -2158,7 +2947,7 @@ payload = {
 save(payload)
 print("saved", OUT)
 `;
-  return `${taskPreamble(jobId, "saveStockDetail", `取 ${ref.name}（${ref.thscode}）的行情快照、近一年日K、估值和财务指标`)}\n${script}\`\`\``;
+  return `${taskPreamble(jobId, "saveStockDetail", `取 ${ref.name}（${ref.thscode}）的行情快照、近一年日K、估值、财务指标，并按 ta.py 口径计算技术指标（MACD/布林线/神奇九转/量比/均线）与近 5 日公告`)}\n${script}\`\`\``;
 }
 
 

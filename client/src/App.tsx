@@ -945,6 +945,9 @@ export function App() {
       setAnalysisError(job.error ?? "分析生成失败，请点重新分析重试。");
     } else if (ref) {
       startAnalysis.mutate({ ref, force: false });
+      // Re-read the detail (cache hit) so the 稳健推荐 grading picks up
+      // the fresh analysis valuation tier instead of the preliminary one.
+      startDetail.mutate({ ref, force: false });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [analysisJob.data]);
@@ -3056,6 +3059,12 @@ function DetailView(props: {
             />
           </Section>
 
+          {/* 稳健推荐与依据：估值档位下方，五项条件全满足才给分批关注 */}
+          <RecommendationSection
+            detail={detail}
+            loading={props.isLoading}
+            analysisLoading={props.analysisLoading}
+          />
           </>
           )}
 
@@ -3329,6 +3338,175 @@ function ValuationTierBanner(props: {
         </p>
       </div>
     </div>
+  );
+}
+
+// ---- 稳健推荐与依据 (conservative recommendation + basis) ----
+// Graded server-side from real technical indicators (MACD / Bollinger
+// reclaim / 神奇九转 / volume / MAs from forward-adjusted daily bars),
+// the last 5 days of notices, sector-board strength and the valuation
+// tier above. 可分批关注 requires all five conditions; anything less
+// is 等待确认/观望 with the missing conditions and trigger prices, and
+// 高9/零轴上死叉 override to 谨慎/减仓警示. Every basis item shows its
+// current value, judgment and backtest evidence — the reasoning is the
+// product, not just the grade.
+type Recommendation = NonNullable<Detail["recommendation"]>;
+
+const GRADE_STYLE: Record<Recommendation["grade"], { color: string; bg: string }> = {
+  可分批关注: { color: "var(--tier-low)", bg: "var(--tier-low-bg)" },
+  等待确认: { color: "var(--tier-high)", bg: "var(--tier-high-bg)" },
+  观望: { color: "var(--dim)", bg: "var(--surface-alt)" },
+  "谨慎/减仓警示": { color: "var(--risk)", bg: "var(--risk-bg)" },
+};
+
+const BASIS_STATUS_STYLE: Record<
+  Recommendation["basis"][number]["status"],
+  { color: string; bg: string }
+> = {
+  满足: { color: "var(--tier-low)", bg: "var(--tier-low-bg)" },
+  未满足: { color: "var(--dim)", bg: "var(--surface-alt)" },
+  警示: { color: "var(--risk)", bg: "var(--risk-bg)" },
+  参考: { color: "var(--tier-fair)", bg: "var(--tier-fair-bg)" },
+  未知: { color: "var(--tier-high)", bg: "var(--tier-high-bg)" },
+};
+
+function RecommendationSection(props: {
+  detail: Detail;
+  loading: boolean;
+  analysisLoading: boolean;
+}) {
+  const rec = props.detail.recommendation;
+  return (
+    <Section
+      title="稳健推荐与依据"
+      subtitle="五项全满足才给分批关注 · 宁缺毋滥"
+    >
+      {!rec ? (
+        <p
+          role="status"
+          className="flex items-center gap-2 text-sm leading-relaxed text-[var(--dim)]"
+        >
+          {props.loading && <Spinner label="计算技术指标中" />}
+          {props.loading
+            ? "正在按前复权日K计算 MACD、布林线、神奇九转、量价与均线，并核查近 5 日公告…"
+            : "技术指标尚未取到，点上方「刷新」重新取数后这里会给出分级与逐项依据。"}
+        </p>
+      ) : (
+        <>
+          <div
+            className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl p-3.5"
+            style={{ backgroundColor: GRADE_STYLE[rec.grade].bg }}
+            role="status"
+            aria-label={`稳健推荐分级：${rec.grade}，五项条件满足 ${rec.satisfiedCount} 项`}
+          >
+            <span
+              className="inline-flex shrink-0 items-center rounded-full px-3.5 py-1.5 text-lg font-bold"
+              style={{
+                color: GRADE_STYLE[rec.grade].color,
+                backgroundColor: "var(--surface)",
+              }}
+            >
+              {rec.grade}
+            </span>
+            <span className="num text-sm font-medium">
+              条件满足 {rec.satisfiedCount}/{rec.totalConditions}
+            </span>
+            {rec.asOf && (
+              <span className="text-xs text-[var(--dim)]">
+                指标截至 {rec.asOf} 日K
+                {props.analysisLoading ? " · 分析生成中，档位可能更新" : ""}
+              </span>
+            )}
+          </div>
+          <p className="pt-3 text-base font-medium leading-relaxed">
+            {rec.summary}
+          </p>
+
+          {rec.missing.length > 0 && (
+            <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface-alt)] p-3.5">
+              <h3 className="text-sm font-semibold">
+                还差什么条件 · 触发价位
+              </h3>
+              <ul className="list-disc space-y-1.5 pt-2 pl-5 text-sm leading-relaxed">
+                {rec.missing.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {rec.basis.length > 0 && (
+            <>
+              <h3 className="pt-5 text-sm font-semibold">
+                推测依据（逐项：数值 → 判定 → 回测证据）
+              </h3>
+              <ul className="divide-y divide-[var(--border)]">
+                {rec.basis.map((item) => (
+                  <li key={item.label} className="py-3">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <span className="text-sm font-semibold">
+                        {item.label}
+                      </span>
+                      <span
+                        className="inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-xs font-bold"
+                        style={{
+                          color: BASIS_STATUS_STYLE[item.status].color,
+                          backgroundColor: BASIS_STATUS_STYLE[item.status].bg,
+                        }}
+                      >
+                        {item.status}
+                      </span>
+                    </div>
+                    <p className="num pt-1 text-sm leading-relaxed">
+                      {item.value}
+                    </p>
+                    <p className="pt-1 text-sm leading-relaxed text-[var(--dim)]">
+                      {item.detail}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+
+          {rec.notices.length > 0 && (
+            <div className="pt-2">
+              <h3 className="text-sm font-semibold">近 5 日公告要点</h3>
+              <ul className="space-y-1.5 pt-2 text-sm leading-relaxed">
+                {rec.notices.map((notice) => (
+                  <li
+                    key={`${notice.date ?? ""}-${notice.title}`}
+                    style={
+                      notice.flagged ? { color: "var(--risk)" } : undefined
+                    }
+                  >
+                    <span className="num text-[var(--dim)]">
+                      {notice.date ?? ""}
+                    </span>{" "}
+                    {notice.title}
+                    {notice.flagged ? "（命中利空关键词，需警惕）" : ""}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <div className="mt-4 rounded-xl bg-[var(--surface-alt)] p-3.5">
+            <p className="text-sm leading-relaxed">{rec.backtestNote}</p>
+            <p className="pt-2 text-xs leading-relaxed text-[var(--dim)]">
+              {rec.disclaimer}
+            </p>
+          </div>
+          <SourceLine
+            extra={
+              rec.asOf
+                ? `技术指标按同花顺前复权日K真实计算，截至 ${rec.asOf}`
+                : undefined
+            }
+          />
+        </>
+      )}
+    </Section>
   );
 }
 
