@@ -23,11 +23,16 @@ const VALUATION_FRESH_MS = 6 * 60 * 60 * 1000;
 const SEARCH_CACHE_MS = 24 * 60 * 60 * 1000;
 const JOB_STALE_MS = 10 * 60 * 1000;
 const ANALYSIS_FRESH_MS = 12 * 60 * 60 * 1000;
-// Sector board （热门板块涨跌） freshness: A股上一交易日 + 美股隔夜收盘
-// only change once a day each, so a few hours of cache spares both the
-// 同花顺 daily quota and Yahoo; a new Asia/Shanghai day always refetches
-// (the US close lands ~05:00 CST, inside the same CST morning).
+// Sector board （热门板块涨跌） freshness: while either market is in its
+// session the board shows today's intraday moves, so the cache shrinks
+// to 5 minutes; outside sessions each group is a settled close that only
+// changes once a day, so a few hours of cache spares both the 同花顺
+// daily quota and Yahoo. A new Asia/Shanghai day always refetches (the
+// US close lands ~05:00 CST, inside the same CST morning), and crossing
+// an open/close boundary with a cache from before it always refetches
+// so 盘中 never shows yesterday and 收盘 never keeps a stale 盘中 label.
 const SECTOR_FRESH_MS = 3 * 60 * 60 * 1000;
+const SECTOR_INTRADAY_FRESH_MS = 5 * 60 * 1000;
 // Valuation methodology version. v1 used PEG 0.8-1.2 as "fair", which
 // labeled most A-shares 高估. v2 (equity_research skill, adapted from
 // anthropics/financial-services): trading comps vs sector median/peers
@@ -495,11 +500,13 @@ const briefingOut = z.object({
   generatedAt: z.string(),
 });
 
-// Sector board below the pre-market briefing: A股热门板块上一交易日涨跌
-// (同花顺概念/行业指数日线） + 美股板块隔夜涨跌 (Yahoo Finance 主题/板块
-// ETF 代理日线，同花顺公开 API 无美股板块接口）. Each group carries its
-// own trade date, source label and error so a partial failure renders
-// honestly instead of blanking the whole module.
+// Sector board below the pre-market briefing: A股热门板块涨跌 （同花顺
+// 概念/行业指数日线） + 美股板块涨跌 (Yahoo Finance 主题/板块 ETF 代理，
+// 同花顺公开 API 无美股板块接口）. During a market's session its group
+// is today's intraday move (mode "intraday", labeled 盘中·今日）; outside
+// the session it is the last completed close （上一交易日 / 隔夜）. Each
+// group carries its own mode, trade date, source label and error so a
+// partial failure renders honestly instead of blanking the module.
 const sectorItem = z.object({
   name: z.string().max(40),
   icon: z.string().max(8),
@@ -510,6 +517,10 @@ const sectorItem = z.object({
   changePct: num,
 });
 const sectorGroup = z.object({
+  // "intraday" = today's session still running, changePct is vs the
+  // previous close as of the fetch; "close" = last completed session.
+  // Defaulted so snapshots cached before this field existed still parse.
+  mode: z.enum(["intraday", "close"]).default("close"),
   tradeDate: z.string().max(20).nullable(),
   source: z.string().max(200),
   error: z.string().max(500).nullable(),
@@ -672,7 +683,7 @@ function sectorBasis(ctx: RecommendationContext): {
   }
   const items = board.aShare.items.filter((i) => i.changePct !== null);
   const dateNote = board.aShare.tradeDate
-    ? `A股热门板块 ${board.aShare.tradeDate} 涨跌`
+    ? `A股热门板块${board.aShare.mode === "intraday" ? "盘中·今日" : ""} ${board.aShare.tradeDate} 涨跌`
     : "A股热门板块上一交易日涨跌";
   const strip = (s: string) =>
     s.replace(/（行业）|\(.*?\)|概念|行业|板块/g, "").trim();
@@ -1592,7 +1603,7 @@ export const Actions = {
 
   getSectorBoards: defineAction({
     description:
-      "Returns the sector board shown below the pre-market briefing: A股热门板块上一交易日涨跌 from 同花顺 concept/industry index daily bars, and 美股板块隔夜涨跌 from Yahoo Finance sector/theme ETF proxies, each group labeled with its trade date and source. Serves the cached snapshot when fresh (same Asia/Shanghai day, under 3 hours); otherwise starts a background fetch job to poll with getJob, returning the stale snapshot meanwhile when one exists.",
+      "Returns the sector board shown below the pre-market briefing: A股热门板块涨跌 from 同花顺 concept/industry index daily bars, and 美股板块涨跌 from Yahoo Finance sector/theme ETF proxies, each group labeled with its mode (intraday = today's session, 盘中·今日； close = last completed session, 上一交易日 / 隔夜）, trade date and source. During either market's session (A股 9:30-15:00 Asia/Shanghai, 美股 9:30-16:00 America/New_York, weekdays) the group shows today's intraday moves and the cache is fresh for only 5 minutes; outside sessions the cache lasts 3 hours. Crossing an open/close boundary always refetches. Otherwise starts a background fetch job to poll with getJob, returning the stale snapshot meanwhile when one exists.",
     request: z.object({ force: z.boolean().default(false) }),
     response: z.object({
       status: jobStatus,
@@ -1618,9 +1629,9 @@ export const Actions = {
         : null;
       const fresh =
         hit &&
+        board &&
         !args.force &&
-        Date.now() - hit.fetchedAt.getTime() < SECTOR_FRESH_MS &&
-        cstDateKey(hit.fetchedAt) === cstDateKey(new Date());
+        sectorBoardFresh(board, hit.fetchedAt, new Date());
       if (fresh) {
         return { status: "done" as const, jobId: null, board, error: null };
       }
@@ -2151,7 +2162,7 @@ export const Actions = {
 
   saveSectorBoards: defineAction({
     description:
-      "Saves the sector board snapshot fetched by the background agent (A股热门板块上一交易日涨跌 from 同花顺, 美股板块隔夜涨跌 from Yahoo Finance ETF proxies; payloadFile is base64 JSON via $file).",
+      "Saves the sector board snapshot fetched by the background agent (A股热门板块涨跌 from 同花顺, 美股板块涨跌 from Yahoo Finance ETF proxies; each group carries mode intraday during its market's session — today's moves — or close for the last completed session; payloadFile is base64 JSON via $file).",
     request: z.object({
       jobId: z.number().int().positive(),
       payloadFile: z.string().min(1),
@@ -3317,25 +3328,149 @@ function cstDateKey(date: Date): string {
   }).format(date);
 }
 
-// A股：上一交易日 = daily bars strictly before today (Asia/Shanghai), so
-// an intraday bar never masquerades as yesterday. 美股：隔夜 = the most
-// recent completed US session; a same-day (ET) bar before the 16:00 ET
-// close is dropped. One group failing never blocks the other.
+// Wall-clock reading of an instant in a market's timezone. Intl carries
+// the DST rules, so America/New_York needs no manual offset table.
+interface ZonedClock {
+  dateKey: string; // yyyy-mm-dd in that zone
+  weekday: number; // 0 = Sunday .. 6 = Saturday, in that zone
+  minutes: number; // minutes since midnight in that zone
+}
+
+const WEEKDAY_INDEX: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+function zonedClock(date: Date, timeZone: string): ZonedClock {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    weekday: "short",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const get = (type: string) =>
+    parts.find((p) => p.type === type)?.value ?? "";
+  return {
+    dateKey: `${get("year")}-${get("month")}-${get("day")}`,
+    weekday: WEEKDAY_INDEX[get("weekday")] ?? 0,
+    minutes: Number(get("hour")) * 60 + Number(get("minute")),
+  };
+}
+
+// Session windows in local minutes. A股 lunch break (11:30-13:00) stays
+// inside the window: the board already holds today's morning moves and
+// the 5-minute cache simply re-checks on open. Holidays are not known
+// to the clock; the fetch script decides intraday vs close from whether
+// today's bar actually exists, and the boundary rules below only force
+// one refetch after an open/close crossing, never a loop.
+const A_SHARE_OPEN_MIN = 9 * 60 + 30;
+const A_SHARE_CLOSE_MIN = 15 * 60;
+const US_OPEN_MIN = 9 * 60 + 30;
+const US_CLOSE_MIN = 16 * 60;
+
+function inSession(clock: ZonedClock, openMin: number, closeMin: number) {
+  return (
+    clock.weekday >= 1 &&
+    clock.weekday <= 5 &&
+    clock.minutes >= openMin &&
+    clock.minutes < closeMin
+  );
+}
+
+function sectorBoardFresh(
+  board: SectorBoardData,
+  fetchedAt: Date,
+  now: Date,
+): boolean {
+  if (cstDateKey(fetchedAt) !== cstDateKey(now)) return false;
+  const aNow = zonedClock(now, "Asia/Shanghai");
+  const aFetched = zonedClock(fetchedAt, "Asia/Shanghai");
+  const usNow = zonedClock(now, "America/New_York");
+  const usFetched = zonedClock(fetchedAt, "America/New_York");
+  const aLive = inSession(aNow, A_SHARE_OPEN_MIN, A_SHARE_CLOSE_MIN);
+  const usLive = inSession(usNow, US_OPEN_MIN, US_CLOSE_MIN);
+  // Cache from before today's open cannot hold today's intraday moves.
+  if (
+    aLive &&
+    (aFetched.dateKey < aNow.dateKey || aFetched.minutes < A_SHARE_OPEN_MIN)
+  ) {
+    return false;
+  }
+  if (
+    usLive &&
+    (usFetched.dateKey < usNow.dateKey || usFetched.minutes < US_OPEN_MIN)
+  ) {
+    return false;
+  }
+  // Cache taken intraday must not keep its 盘中 label past the close;
+  // refetch once for the final close.
+  if (
+    board.aShare.mode === "intraday" &&
+    aNow.weekday >= 1 &&
+    aNow.weekday <= 5 &&
+    aNow.minutes >= A_SHARE_CLOSE_MIN &&
+    aFetched.dateKey === aNow.dateKey &&
+    aFetched.minutes < A_SHARE_CLOSE_MIN
+  ) {
+    return false;
+  }
+  if (
+    board.us.mode === "intraday" &&
+    usNow.weekday >= 1 &&
+    usNow.weekday <= 5 &&
+    usNow.minutes >= US_CLOSE_MIN &&
+    usFetched.dateKey === usNow.dateKey &&
+    usFetched.minutes < US_CLOSE_MIN
+  ) {
+    return false;
+  }
+  const windowMs =
+    aLive || usLive ? SECTOR_INTRADAY_FRESH_MS : SECTOR_FRESH_MS;
+  return now.getTime() - fetchedAt.getTime() < windowMs;
+}
+
+// Intraday rule (user request 2026-12-15: 盘中就用当天的数据): while a
+// market's session is running its group shows today's move vs the
+// previous close (mode "intraday"); outside the session it shows the
+// last completed close (mode "close": A股上一交易日 / 美股隔夜）.
+// A股：today's forming daily bar carries the live close_price (verified
+// 2026-12-15 against the index snapshot last_price), so the same
+// historical-batch call serves both modes and a missing today-bar means
+// holiday/weekend, never a mislabeled yesterday. 美股：Yahoo meta
+// regularMarketChangePercent during the regular session (session bounds
+// from currentTradingPeriod, epoch-based so DST and early closes are
+// handled), daily bars otherwise. One group failing never blocks the
+// other.
 function sectorTaskMessage(jobId: number): string {
   const script = `${PY_COMMON}
 import datetime, time, urllib.request
+from zoneinfo import ZoneInfo
 
 A_SECTORS = ${JSON.stringify(A_SHARE_SECTORS)}
 US_SECTORS = ${JSON.stringify(US_SECTORS)}
 CST = datetime.timezone(datetime.timedelta(hours=8))
+ET = ZoneInfo("America/New_York")
 
 def a_share_group():
     items = [dict(s, changePct=None) for s in A_SECTORS]
     by_code = {i["code"]: i for i in items}
-    today = datetime.datetime.now(CST).date()
+    now_cst = datetime.datetime.now(CST)
+    today = now_cst.date()
+    minutes = now_cst.hour * 60 + now_cst.minute
+    # Before the 9:30 open a today-dated bar is not a session yet.
+    include_today = minutes >= 570
     now_ms = int(time.time() * 1000)
     start_ms = now_ms - 25 * 86400 * 1000
-    trade_dates = []
+    results = {}
     errors = []
     codes = [s["code"] for s in A_SECTORS]
     for i in range(0, len(codes), 10):
@@ -3352,19 +3487,29 @@ def a_share_group():
                 if b.get("close_price") is None or not b.get("date_ms"):
                     continue
                 day = datetime.datetime.fromtimestamp(b["date_ms"] / 1000, CST).date()
-                if day < today:
+                if day < today or (day == today and include_today):
                     bars.append((day, b["close_price"]))
             bars.sort()
             if len(bars) >= 2 and code in by_code and bars[-2][1]:
-                by_code[code]["changePct"] = round((bars[-1][1] / bars[-2][1] - 1) * 100, 4)
-                trade_dates.append(bars[-1][0])
+                results[code] = (round((bars[-1][1] / bars[-2][1] - 1) * 100, 4), bars[-1][0])
+    trade_date = None
+    intraday = False
+    if results:
+        trade_date = max(day for _, day in results.values())
+        # A tile whose last bar predates the group's latest session would
+        # mix sessions under one label; leave it as -- instead.
+        for code, (change, day) in results.items():
+            if day == trade_date:
+                by_code[code]["changePct"] = change
+        intraday = trade_date == today and minutes < 900 and now_cst.weekday() < 5
     error = None
-    if errors and not trade_dates:
+    if errors and trade_date is None:
         error = "同花顺板块指数取数失败：" + errors[0]
     elif errors:
         error = "部分板块取数失败，下方为已取到的部分。"
     return {
-        "tradeDate": max(trade_dates).isoformat() if trade_dates else None,
+        "mode": "intraday" if intraday else "close",
+        "tradeDate": trade_date.isoformat() if trade_date else None,
         "source": "同花顺金融数据 API（概念/行业指数日线）",
         "error": error,
         "items": items,
@@ -3376,32 +3521,58 @@ def yahoo_json(url):
         return json.loads(resp.read().decode("utf-8"))
 
 def us_change(resp):
-    # resp: one chart/spark response with timestamp + daily closes.
+    # resp: one chart/spark response. Returns (changePct, tradeDate,
+    # intraday). Intraday uses Yahoo's regular-session change percent;
+    # otherwise the last completed daily bar vs the one before it.
     meta = resp.get("meta") or {}
-    offset = meta.get("gmtoffset")
-    if offset is None:
-        offset = -5 * 3600
-    tz = datetime.timezone(datetime.timedelta(seconds=offset))
+    now_ts = time.time()
+    now_et = datetime.datetime.now(ET)
+    today_et = now_et.date()
+    reg = (meta.get("currentTradingPeriod") or {}).get("regular") or {}
+    reg_start = reg.get("start")
+    reg_end = reg.get("end")
+    if reg_start and reg_end:
+        in_session = reg_start <= now_ts < reg_end
+        session_done_today = (
+            reg_end <= now_ts
+            and datetime.datetime.fromtimestamp(reg_start, ET).date() == today_et
+        )
+    else:
+        mins = now_et.hour * 60 + now_et.minute
+        in_session = now_et.weekday() < 5 and 570 <= mins < 960
+        session_done_today = now_et.weekday() < 5 and mins >= 960
+    rmt = meta.get("regularMarketTime")
+    rmt_day = datetime.datetime.fromtimestamp(rmt, ET).date() if rmt else None
+    pct = meta.get("regularMarketChangePercent")
+    if in_session and rmt_day == today_et and pct is not None:
+        return round(pct, 4), today_et, True
     stamps = resp.get("timestamp") or []
     closes = ((resp.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
     bars = []
     for ts, close in zip(stamps, closes):
         if close:
-            bars.append((datetime.datetime.fromtimestamp(ts, tz), close))
+            bars.append((datetime.datetime.fromtimestamp(ts, ET), close))
     bars.sort(key=lambda x: x[0])
-    now_et = datetime.datetime.now(tz)
-    # Drop today's still-open session: 隔夜 means the last completed close.
-    while bars and bars[-1][0].date() >= now_et.date() and now_et.hour < 16:
+    if (
+        in_session
+        and len(bars) >= 2
+        and bars[-1][0].date() == today_et
+        and bars[-2][1]
+    ):
+        return round((bars[-1][1] / bars[-2][1] - 1) * 100, 4), today_et, True
+    # Close mode: drop today's bar unless today's session already ended
+    # (after the close it is the final close, 隔夜 from China).
+    while bars and bars[-1][0].date() >= today_et and not session_done_today:
         bars.pop()
     if len(bars) < 2 or not bars[-2][1]:
-        return None, None
+        return None, None, False
     change = round((bars[-1][1] / bars[-2][1] - 1) * 100, 4)
-    return change, bars[-1][0].date()
+    return change, bars[-1][0].date(), False
 
 def us_group():
     items = [dict(s, changePct=None) for s in US_SECTORS]
     by_code = {i["code"]: i for i in items}
-    trade_dates = []
+    results = {}
     symbols = ",".join(s["code"] for s in US_SECTORS)
     spark_error = None
     try:
@@ -3410,32 +3581,40 @@ def us_group():
             code = entry.get("symbol")
             responses = entry.get("response") or []
             if code in by_code and responses:
-                change, day = us_change(responses[0])
-                if change is not None:
-                    by_code[code]["changePct"] = change
-                    trade_dates.append(day)
+                results[code] = us_change(responses[0])
     except Exception as e:
         spark_error = str(e)
     # Per-ticker chart fallback for anything the batch missed.
     for item in items:
-        if item["changePct"] is not None:
+        got = results.get(item["code"])
+        if got and got[0] is not None:
             continue
         try:
             data = yahoo_json("https://query1.finance.yahoo.com/v8/finance/chart/%s?range=10d&interval=1d" % item["code"])
             result = (data.get("chart", {}).get("result") or [None])[0]
             if result:
-                change, day = us_change(result)
-                if change is not None:
-                    item["changePct"] = change
-                    trade_dates.append(day)
+                change = us_change(result)
+                if change[0] is not None:
+                    results[item["code"]] = change
         except Exception:
             pass
+    intraday = any(v[2] for v in results.values() if v[0] is not None)
+    trade_dates = []
+    for code, (change, day, is_intraday) in results.items():
+        if change is None:
+            continue
+        # Never mix a stale close tile into a 盘中 board.
+        if intraday and not is_intraday:
+            continue
+        by_code[code]["changePct"] = change
+        trade_dates.append(day)
     error = None
     if not trade_dates:
         error = "Yahoo Finance 美股 ETF 行情取数失败" + (("：" + spark_error) if spark_error else "。")
     elif any(i["changePct"] is None for i in items):
         error = "个别美股 ETF 未取到行情，显示为 --。"
     return {
+        "mode": "intraday" if intraday else "close",
         "tradeDate": max(trade_dates).isoformat() if trade_dates else None,
         "source": "Yahoo Finance 公开行情（主题/板块 ETF 代理）",
         "error": error,
@@ -3446,15 +3625,15 @@ payload = {}
 try:
     payload["aShare"] = a_share_group()
 except Exception as e:
-    payload["aShare"] = {"tradeDate": None, "source": "同花顺金融数据 API（概念/行业指数日线）", "error": "A股板块取数失败：" + str(e), "items": [dict(s, changePct=None) for s in A_SECTORS]}
+    payload["aShare"] = {"mode": "close", "tradeDate": None, "source": "同花顺金融数据 API（概念/行业指数日线）", "error": "A股板块取数失败：" + str(e), "items": [dict(s, changePct=None) for s in A_SECTORS]}
 try:
     payload["us"] = us_group()
 except Exception as e:
-    payload["us"] = {"tradeDate": None, "source": "Yahoo Finance 公开行情（主题/板块 ETF 代理）", "error": "美股板块取数失败：" + str(e), "items": [dict(s, changePct=None) for s in US_SECTORS]}
+    payload["us"] = {"mode": "close", "tradeDate": None, "source": "Yahoo Finance 公开行情（主题/板块 ETF 代理）", "error": "美股板块取数失败：" + str(e), "items": [dict(s, changePct=None) for s in US_SECTORS]}
 save(payload)
 print("saved", OUT)
 `;
-  return `${taskPreamble(jobId, "saveSectorBoards", "取 A股热门板块上一交易日涨跌（同花顺概念/行业指数日线）和美股板块隔夜涨跌（Yahoo Finance 主题/板块 ETF 日线）")}\n${script}\`\`\``;
+  return `${taskPreamble(jobId, "saveSectorBoards", "取热门板块涨跌：A股盘中（9:30-15:00）取今日涨跌、非盘中取上一交易日收盘（同花顺概念/行业指数日线），美股盘中（美东9:30-16:00）取今日涨跌、非盘中取隔夜收盘（Yahoo Finance 主题/板块 ETF）")}\n${script}\`\`\``;
 }
 
 // Latest report period whose disclosure deadline has passed (Asia/Shanghai),

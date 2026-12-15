@@ -2332,16 +2332,19 @@ function BriefingBody({ body }: { body: string }) {
   );
 }
 
-// 热门板块涨跌， below the pre-market briefing: A股热门板块上一交易日
-// 涨跌 （同花顺概念/行业指数） / 美股板块隔夜涨跌 (Yahoo Finance 主题/
-// 板块 ETF 代理）, switched with the 大A / 美股 capsule at the top right
-// like the user's 市场魔方助手 reference (title left, switch right,
-// selected side gold-filled); one group shows at a time in the
-// two-column tile grid （图标+板块名+涨跌幅，红涨绿跌 ▲▼), switching is
-// in place (no refetch, no scroll jump) and the last choice is
-// remembered on this device. The server caches the snapshot for a few
-// hours; opening the page only starts a fetch job when the cache is
-// stale, and the previous board stays visible while a refresh runs.
+// 热门板块涨跌， below the pre-market briefing: A股热门板块涨跌 （同花顺
+// 概念/行业指数） / 美股板块涨跌 (Yahoo Finance 主题/板块 ETF 代理）,
+// switched with the 大A / 美股 capsule at the top right like the user's
+// 市场魔方助手 reference (title left, switch right, selected side
+// gold-filled); one group shows at a time in the two-column tile grid
+// （图标+板块名+涨跌幅，红涨绿跌 ▲▼), switching is in place (no refetch,
+// no scroll jump) and the last choice is remembered on this device.
+// During a market's session its group shows today's intraday moves
+// （盘中·今日 badge + update time, server cache 5 minutes, this query
+// re-checks every 5 minutes while intraday); outside the session it
+// shows the last completed close （上一交易日 / 隔夜， cache a few hours).
+// Opening the page only starts a fetch job when the cache is stale, and
+// the previous board stays visible while a refresh runs.
 type SectorMarket = "a" | "us";
 const SECTOR_MARKET_KEY = "ge-gu-sector-market";
 
@@ -2372,6 +2375,16 @@ function SectorBoardsSection() {
     queryKey: ["sector-boards"],
     queryFn: () => api.getSectorBoards({ force: false }),
     staleTime: 60 * 1000,
+    // While either market is intraday, re-check every 5 minutes so an
+    // open page keeps showing today's moves (the server only starts a
+    // fetch job when its 5-minute intraday cache has expired).
+    refetchInterval: (query) => {
+      const board = query.state.data?.board;
+      return board &&
+        (board.aShare.mode === "intraday" || board.us.mode === "intraday")
+        ? 5 * 60 * 1000
+        : false;
+    },
   });
   useEffect(() => {
     const data = boards.data;
@@ -2421,6 +2434,36 @@ function SectorBoardsSection() {
   });
   const board = boards.data?.board ?? null;
   const updating = pendingJob !== null || refresh.isPending;
+  // Group label from the server's mode: intraday is always today's
+  // session; a close dated today (Asia/Shanghai) is 今日收盘， an older
+  // A股 close is 上一交易日， and a US close is 隔夜 from China.
+  const todayCst = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+  }).format(new Date());
+  // A股 lunch break (11:30-13:00) still shows today's morning moves,
+  // but the badge says 午休 instead of 盘中 until the afternoon session.
+  const cstParts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Shanghai",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date());
+  const cstMinutes =
+    Number(cstParts.find((p) => p.type === "hour")?.value ?? 0) * 60 +
+    Number(cstParts.find((p) => p.type === "minute")?.value ?? 0);
+  const aLunch =
+    board?.aShare.mode === "intraday" && cstMinutes >= 690 && cstMinutes < 780;
+  const aLabel = !board
+    ? "上一交易日"
+    : board.aShare.mode === "intraday"
+      ? aLunch
+        ? "午间休市·今日"
+        : "盘中·今日"
+      : board.aShare.tradeDate === todayCst
+        ? "今日收盘"
+        : "上一交易日";
+  const usLabel =
+    board && board.us.mode === "intraday" ? "盘中·今日（美东）" : "隔夜";
   return (
     <section className="pt-8" aria-label="热门板块涨跌">
       <div className="flex items-center justify-between gap-2">
@@ -2526,16 +2569,23 @@ function SectorBoardsSection() {
           {market === "a" ? (
             <SectorGroup
               title="A股热门板块"
-              dateLabel="上一交易日"
+              dateLabel={aLabel}
               group={board.aShare}
+              updatedAt={board.fetchedAt}
+              badge={aLunch ? "午休" : "盘中"}
             />
           ) : (
-            <SectorGroup title="美股板块" dateLabel="隔夜" group={board.us} />
+            <SectorGroup
+              title="美股板块"
+              dateLabel={usLabel}
+              group={board.us}
+              updatedAt={board.fetchedAt}
+            />
           )}
           <p className="pt-3 text-xs leading-relaxed text-[var(--dim)]">
             更新于 {fmtDateTime(board.fetchedAt)}。
             {market === "us" &&
-              "美股无同花顺板块接口，用主题/板块 ETF 代理（每格标注代码），涨跌为 ETF 隔夜收盘涨跌。"}
+              `美股无同花顺板块接口，用主题/板块 ETF 代理（每格标注代码），涨跌为 ETF ${board.us.mode === "intraday" ? "盘中" : "隔夜收盘"}涨跌。`}
           </p>
         </>
       )}
@@ -2547,7 +2597,7 @@ function SectorBoardsSection() {
               className="flex items-center gap-2 text-sm text-[var(--dim)]"
             >
               <Spinner label="板块数据取数中" />
-              正在取 A股热门板块上一交易日与美股板块隔夜涨跌，通常不到一分钟…
+              正在取 A股与美股热门板块涨跌（盘中取今日、非盘中取上一交易日/隔夜收盘），通常不到一分钟…
             </p>
           ) : (
             <>
@@ -2576,8 +2626,11 @@ function SectorGroup(props: {
   title: string;
   dateLabel: string;
   group: SectorGroupData;
+  updatedAt: string;
+  badge?: string;
 }) {
   const { group } = props;
+  const intraday = group.mode === "intraday";
   const valid = group.items.filter(
     (item): item is typeof item & { changePct: number } =>
       item.changePct !== null,
@@ -2592,11 +2645,26 @@ function SectorGroup(props: {
       : null;
   return (
     <div className="pt-5">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <h3 className="text-base font-semibold">{props.title}</h3>
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+        <h3 className="flex items-center gap-2 text-base font-semibold">
+          {props.title}
+          {intraday && (
+            <span
+              className="rounded-full px-2 py-0.5 text-xs font-semibold"
+              style={{
+                color: "var(--risk)",
+                backgroundColor: "var(--risk-bg)",
+                border: "1px solid var(--risk-border)",
+              }}
+            >
+              ● {props.badge ?? "盘中"}
+            </span>
+          )}
+        </h3>
         <span className="text-sm text-[var(--dim)]">
           {props.dateLabel}
           {group.tradeDate ? ` · ${fmtTradeDate(group.tradeDate)}` : ""}
+          {intraday ? ` · 更新于 ${fmtTime(props.updatedAt)}` : ""}
         </span>
       </div>
       {leader && laggard && leader.code !== laggard.code && (
@@ -2664,7 +2732,8 @@ function SectorGroup(props: {
         </ul>
       )}
       <p className="pt-2 text-xs text-[var(--dim)]">
-        数据由{group.source}提供 · {props.dateLabel}收盘涨跌
+        数据由{group.source}提供 · {props.dateLabel}
+        {intraday ? "涨跌（对上一交易日收盘）" : "收盘涨跌"}
         {group.tradeDate ? `（${fmtTradeDate(group.tradeDate)}）` : ""}
       </p>
     </div>
