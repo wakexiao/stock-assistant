@@ -2078,7 +2078,7 @@ function GroupPanel(props: {
           。
           {sorting
             ? "点 ↑ ↓ 调整顺序，改完自动保存，排好点「完成排序」。"
-            : "名称旁标签为估值档位（低估/合理/偏高/高估，带「初」为初步判断），点任意一只看大新闻、估值合理性和风险分析。"}
+            : "名称旁标签为估值档位（低估/合理/偏高/高估，带「初」为初步判断），点任意一只看六模块分析（战略、业务、财务、护城河、风险、估值）。"}
         </p>
       </section>
 
@@ -2209,7 +2209,7 @@ function HoldingsSection(props: {
       <p className="pt-2 text-xs text-[var(--dim)]">
         数据由同花顺金融数据 API 提供
         {updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}
-        。名称旁标签为估值档位（低估/合理/偏高/高估，带「初」为初步判断，有分析时以分析档位为准）；点任意一只看大新闻、估值合理性和风险分析，搜索可添加新持仓。
+        。名称旁标签为估值档位（低估/合理/偏高/高估，带「初」为初步判断，有分析时以分析档位为准）；点任意一只看六模块分析（战略、业务、财务、护城河、风险、估值），搜索可添加新持仓。
       </p>
     </section>
   );
@@ -3792,12 +3792,12 @@ function VerdictCard(props: {
               有 {a.risks.length} 条风险点，点开分析查看
             </button>
           )}
-          {a.valuationStandard < 2 && (
+          {(a.valuationStandard < 2 || a.frameworkVersion < 2) && (
             <p className="flex items-center gap-2 pt-3 text-sm text-[var(--dim)]">
               {props.loading && <Spinner label="分析生成中" />}
               {props.loading
-                ? "这是旧估值标准的上一版，正在按校准标准重新生成…"
-                : "这是旧估值标准的上一版，重新分析后按校准标准更新。"}
+                ? "这是上一版分析，正在按六模块框架重新生成…"
+                : "这是上一版分析，重新分析后按六模块框架更新。"}
             </p>
           )}
         </>
@@ -3807,7 +3807,7 @@ function VerdictCard(props: {
           className="flex items-center gap-2 pt-3 text-sm leading-relaxed text-[var(--dim)]"
         >
           <Spinner label="分析生成中" />
-          Muse 分析生成中：大新闻、估值、板块同行和风险，通常需要几分钟…
+          Muse 分析生成中：按六模块框架梳理战略、业务、财务、护城河、风险与估值，通常需要几分钟…
         </p>
       ) : props.error ? (
         <div className="pt-3">
@@ -3877,6 +3877,11 @@ function AnalysisSection(props: {
     !noRiskText &&
     (a.risks.length > 0 || a.riskAnalysis.trim() !== "");
   const hasRiskBlock = blocks.some(([title]) => title === "风险分析");
+  // Six-module research (china_stock_research framework). When present it
+  // replaces the legacy 大新闻/估值/风险 blocks; old cached analyses keep
+  // the legacy layout until the framework regeneration lands.
+  const research =
+    a?.research && a.research.modules.length > 0 ? a.research : null;
   const riskList = a && a.risks.length > 0 && (
     <ul
       className="list-disc space-y-1 pl-5 pt-1 text-base leading-relaxed"
@@ -3913,7 +3918,7 @@ function AnalysisSection(props: {
           className="flex items-center gap-2 pt-3 text-sm leading-relaxed text-[var(--dim)]"
         >
           <Spinner label="分析生成中" />
-          Muse 正在梳理大新闻、合理估值、板块同行、股东户数、营收构成和风险，通常需要几分钟…
+          Muse 正在按六模块框架梳理战略、业务、财务、护城河、风险催化剂与估值，并核对板块同行、股东户数和营收构成，通常需要几分钟…
         </p>
       )}
       {props.loading && a && (
@@ -3950,7 +3955,111 @@ function AnalysisSection(props: {
           {!props.hideVerdict && (
             <p className="pt-3 text-base font-medium leading-relaxed">{a.verdict}</p>
           )}
-          {blocks.map(([title, text]) => {
+          {research && (
+            <>
+              {(research.companyType || research.overlay) && (
+                <p className="pt-3 text-sm leading-relaxed text-[var(--dim)]">
+                  {research.companyType && (
+                    <span className="font-semibold text-[var(--text)]">
+                      公司类型：{research.companyType}
+                    </span>
+                  )}
+                  {research.overlay ? ` · ${research.overlay}` : ""}
+                </p>
+              )}
+              {research.modules.map((mod, i) => {
+                const isRisk = mod.key === "risk" && showRisk;
+                return (
+                  <div
+                    key={mod.key}
+                    className={
+                      isRisk ? "mt-4 rounded-xl border p-3.5" : "pt-5"
+                    }
+                    style={
+                      isRisk
+                        ? {
+                            backgroundColor: "var(--risk-bg)",
+                            borderColor: "var(--risk-border)",
+                          }
+                        : undefined
+                    }
+                  >
+                    <div className="flex items-center gap-2">
+                      <h3
+                        className={
+                          isRisk
+                            ? "text-base font-bold"
+                            : "text-base font-semibold"
+                        }
+                        style={isRisk ? { color: "var(--risk)" } : undefined}
+                      >
+                        {i + 1}. {mod.title}
+                      </h3>
+                      {mod.key === "valuation" && tier && (
+                        <TierBadge tier={tier} />
+                      )}
+                    </div>
+                    {mod.facts.length > 0 && (
+                      <>
+                        <h4 className="pt-2 text-xs font-semibold tracking-wide text-[var(--dim)]">
+                          事实
+                        </h4>
+                        <ul className="list-disc space-y-1 pl-5 pt-1 text-base leading-relaxed">
+                          {mod.facts.map((fact) => (
+                            <li key={fact}>{fact}</li>
+                          ))}
+                        </ul>
+                      </>
+                    )}
+                    {mod.interpretation && (
+                      <>
+                        <h4 className="pt-3 text-xs font-semibold tracking-wide text-[var(--dim)]">
+                          解读
+                        </h4>
+                        <p className="pt-1 text-base leading-relaxed">
+                          {mod.interpretation}
+                        </p>
+                      </>
+                    )}
+                    {mod.openQuestions.length > 0 && (
+                      <>
+                        <h4 className="pt-3 text-xs font-semibold tracking-wide text-[var(--dim)]">
+                          待验证问题
+                        </h4>
+                        <ul className="space-y-1 pt-1 text-sm leading-relaxed text-[var(--dim)]">
+                          {mod.openQuestions.map((q) => (
+                            <li key={q}>？{q}</li>
+                          ))}
+                        </ul>
+                      </>
+                    )}
+                    {isRisk && riskList && (
+                      <>
+                        <h4
+                          className="pt-3 text-sm font-bold"
+                          style={{ color: "var(--risk)" }}
+                        >
+                          风险点
+                        </h4>
+                        {riskList}
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+              {a.trendBrief && (
+                <div className="pt-5">
+                  <h3 className="text-sm font-semibold text-[var(--dim)]">
+                    走势背景
+                  </h3>
+                  <p className="pt-1 text-base leading-relaxed">
+                    {a.trendBrief}
+                  </p>
+                </div>
+              )}
+            </>
+          )}
+          {!research && blocks.map(([title, text]) => {
             if (title === "风险分析" && showRisk) {
               return (
                 <div
@@ -3996,7 +4105,7 @@ function AnalysisSection(props: {
               </div>
             );
           })}
-          {!hasRiskBlock && riskList && (
+          {!research && !hasRiskBlock && riskList && (
             <div
               className={
                 showRisk ? "mt-4 rounded-xl border p-3.5" : "pt-4"
@@ -4027,9 +4136,11 @@ function AnalysisSection(props: {
             分析生成于 {fmtDateTime(a.generatedAt)}
             {a.dataTime ? ` · 行情数据时间 ${a.dataTime}` : ""}，基于同花顺金融数据
             API 的行情、估值、财报与新闻，板块/股东/营收构成另注公开来源。
-            {a.valuationStandard >= 2
-              ? "估值按板块可比为主、PEG 校准的口径判断。"
-              : "本版为旧估值标准，打开时会自动按校准标准重新生成。"}
+            {research
+              ? "按六模块框架（战略/业务/财务/护城河/风险催化剂/估值）组织，事实与解读分开；估值按板块可比为主、PEG 校准的口径判断。"
+              : a.frameworkVersion >= 2
+                ? "估值按板块可比为主、PEG 校准的口径判断。"
+                : "本版为旧框架，打开时会自动按六模块框架重新生成。"}
             仅供参考，不构成投资建议。
           </p>
         </>
