@@ -114,6 +114,27 @@ function Spinner({ label }: { label: string }) {
   );
 }
 
+// ---- page scrolling ----
+// The page does not scroll on the document: the SDK root
+// ([data-generated-space-root]) is a fixed, overflow:auto container, so
+// window.scrollY stays 0 and window.scrollTo is a no-op. Every scroll
+// read/write must go through that container (falling back to the
+// window if the shell ever scrolls the document instead).
+function pageScroller(): HTMLElement | null {
+  if (typeof document === "undefined") return null;
+  return document.querySelector<HTMLElement>("[data-generated-space-root]");
+}
+
+function pageScrollTop(): number {
+  return Math.max(window.scrollY, pageScroller()?.scrollTop ?? 0);
+}
+
+function scrollPageTo(top: number) {
+  const scroller = pageScroller();
+  if (scroller) scroller.scrollTop = top;
+  window.scrollTo({ top });
+}
+
 // ---- scroll-safe taps for stock list rows ----
 // Scrolling the holdings / watchlist / recent / search lists sometimes
 // ended in a stray click that opened the detail page: a small drag that
@@ -174,7 +195,7 @@ function TapButton(props: {
         pressRef.current = {
           x: event.clientX,
           y: event.clientY,
-          scrollY: window.scrollY,
+          scrollY: pageScrollTop(),
           duringScroll:
             event.pointerType !== "mouse" &&
             Date.now() - lastScrollAt < TAP_SCROLL_WINDOW_MS,
@@ -214,7 +235,7 @@ function TapButton(props: {
         ) {
           return;
         }
-        if (Math.abs(window.scrollY - press.scrollY) > 4) return;
+        if (Math.abs(pageScrollTop() - press.scrollY) > 4) return;
         props.onTap();
       }}
     >
@@ -363,6 +384,9 @@ export function App() {
   // not on the holdings tab. Temporary optimistic group ids (negative)
   // are never persisted.
   const scrollYRef = useRef(initialUi?.scrollY ?? 0);
+  // List offset to return to when leaving a stock detail, so back
+  // lands where the user tapped instead of jumping to the top.
+  const listScrollRef = useRef(0);
   useEffect(() => {
     saveUiState({
       tab: typeof activeTab === "number" && activeTab < 0 ? "holdings" : activeTab,
@@ -378,7 +402,7 @@ export function App() {
     const onScroll = () => {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        scrollYRef.current = window.scrollY;
+        scrollYRef.current = pageScrollTop();
         saveUiState({
           tab:
             typeof activeTab === "number" && activeTab < 0
@@ -405,11 +429,14 @@ export function App() {
         scrollY: scrollYRef.current,
       });
     }, 60 * 1000);
-    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("scroll", onScroll, {
+      passive: true,
+      capture: true,
+    });
     return () => {
       window.clearTimeout(timer);
       window.clearInterval(keepAlive);
-      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("scroll", onScroll, { capture: true });
     };
   }, [activeTab, selected, input, searchItems, pickerFor]);
 
@@ -1071,7 +1098,7 @@ export function App() {
     if (selected && !detailData && !detailError) return;
     const y = pendingScrollRestore.current;
     pendingScrollRestore.current = null;
-    requestAnimationFrame(() => window.scrollTo({ top: y }));
+    requestAnimationFrame(() => scrollPageTo(y));
   }, [home.data, detailData, detailError, selected]);
   useEffect(() => {
     const cancel = () => {
@@ -1122,6 +1149,7 @@ export function App() {
   }
 
   function openStock(ref: StockRef) {
+    listScrollRef.current = pageScrollTop();
     setSelected(ref);
     // Cache-first: paint the last seen detail/analysis immediately,
     // then let the mutations revalidate behind it (行情先出、分析后到，
@@ -1137,7 +1165,7 @@ export function App() {
     setPendingAnalysis(null);
     startDetail.mutate({ ref, force: false });
     startAnalysis.mutate({ ref, force: false });
-    window.scrollTo({ top: 0 });
+    scrollPageTo(0);
   }
 
   function submitCreateGroup(event: FormEvent) {
@@ -1154,15 +1182,18 @@ export function App() {
     setActiveTab(tab);
     setSelected(null);
     setPickerFor(null);
-    window.scrollTo({ top: 0 });
+    scrollPageTo(0);
   }
 
   // Detail is a full-page switch; going back keeps the tab the user came
-  // from (activeTab is untouched while a stock is open).
+  // from (activeTab is untouched while a stock is open) and restores the
+  // list offset they tapped from. Deferred a frame so the list has
+  // rendered and the offset is not clamped by the shorter detail page.
   function goHome() {
     setSelected(null);
     setPickerFor(null);
-    window.scrollTo({ top: 0 });
+    const y = listScrollRef.current;
+    requestAnimationFrame(() => scrollPageTo(y));
   }
 
   function moveGroup(groupId: number, direction: -1 | 1) {
@@ -1281,7 +1312,7 @@ export function App() {
             </p>
           )}
           {searchItems && searchItems.length > 0 && (
-            <ul className="mt-2 max-h-[55vh] divide-y divide-[var(--border)] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+            <ul className="mt-2 max-h-[55vh] touch-pan-y divide-y divide-[var(--border)] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]">
               {searchItems.map((item) => (
                 <li key={item.thscode} className="flex items-center gap-1 pr-2">
                   <TapButton

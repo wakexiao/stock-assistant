@@ -96,6 +96,22 @@ body {
     sans-serif;
 }
 
+/* Pull-down at the top of the list must not chain out of the page:
+   without this, the overscroll gesture reaches the host webview /
+   browser and fires its pull-to-refresh (whole-page reload), while on
+   short lists the same drag sometimes did nothing at all — the
+   "sometimes stuck, sometimes refreshes" behaviour. `contain` keeps
+   the local bounce so the list still moves under the finger, but the
+   gesture never leaves the scroller; refreshing data stays on the
+   explicit 刷新行情 / 刷新 buttons. The real scroller is the SDK's
+   fixed [data-generated-space-root] container, not the document, so
+   it needs the rule too. */
+html,
+body,
+[data-generated-space-root] {
+  overscroll-behavior-y: contain;
+}
+
 .num {
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font-variant-numeric: tabular-nums;
