@@ -2995,24 +2995,6 @@ function DetailView(props: {
 
           {detailTab === "overview" && (
           <>
-          {/* 近一年走势 */}
-          <Section title="近一年走势" subtitle="日 K · 前复权收盘价">
-            {detail.history.error ? (
-              <SectionError title="走势" error={detail.history.error} />
-            ) : detail.history.bars.length > 1 ? (
-              <PriceChart bars={detail.history.bars} />
-            ) : (
-              <SectionError title="走势" error="接口未返回足够的历史行情" />
-            )}
-            <SourceLine
-              extra={
-                detail.history.timestamp
-                  ? `最新 K 线 ${fmtDate(new Date(detail.history.timestamp).toISOString())}`
-                  : undefined
-              }
-            />
-          </Section>
-
           {/* 估值 */}
           <Section title="估值" subtitle="最新估值快照">
             {refStock.assetType !== "fund-etf" && (
@@ -3059,7 +3041,25 @@ function DetailView(props: {
             />
           </Section>
 
-          {/* 稳健推荐与依据：估值档位下方，五项条件全满足才给分批关注 */}
+          {/* 近一年走势 */}
+          <Section title="近一年走势" subtitle="日 K · 前复权收盘价">
+            {detail.history.error ? (
+              <SectionError title="走势" error={detail.history.error} />
+            ) : detail.history.bars.length > 1 ? (
+              <PriceChart bars={detail.history.bars} />
+            ) : (
+              <SectionError title="走势" error="接口未返回足够的历史行情" />
+            )}
+            <SourceLine
+              extra={
+                detail.history.timestamp
+                  ? `最新 K 线 ${fmtDate(new Date(detail.history.timestamp).toISOString())}`
+                  : undefined
+              }
+            />
+          </Section>
+
+          {/* 稳健推荐与依据：估值与近一年走势下方，五项条件全满足才给分批关注 */}
           <RecommendationSection
             detail={detail}
             loading={props.isLoading}
