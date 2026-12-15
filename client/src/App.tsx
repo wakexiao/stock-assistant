@@ -244,6 +244,217 @@ function TapButton(props: {
   );
 }
 
+// ---- swipe-to-delete rows (holdings / watchlist members) ----
+// iOS-style: swipe a row left to reveal a red 删除 button; tapping it
+// widens the button to 确认移出 for a second confirmation before anything
+// is removed. Direction lock keeps vertical scrolling safe: the row only
+// starts moving once the drag is clearly horizontal (|dx| past the lock
+// distance and well beyond |dy|); a vertical-dominant drag is handed to
+// the page scroller (touch-action: pan-y) and never moves the row. The
+// parent owns which row is open, so only one row is open at a time;
+// tapping anywhere outside the open row, tapping the open row itself, or
+// scrolling the page closes it. The delete button stays keyboard-focusable
+// (focusing it reveals the row), so removal does not require a swipe.
+const SWIPE_ACTION_WIDTH = 76;
+const SWIPE_CONFIRM_WIDTH = 104;
+const SWIPE_LOCK_PX = 12;
+
+function SwipeDeleteRow(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  deleteAriaLabel: string;
+  confirmAriaLabel: string;
+  onDelete: () => void;
+  disabled?: boolean;
+  children: ReactNode;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const [dragOffset, setDragOffset] = useState<number | null>(null);
+  const rowRef = useRef<HTMLLIElement | null>(null);
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startAt: number;
+    baseOffset: number;
+    lock: "none" | "horizontal" | "vertical";
+  } | null>(null);
+  const suppressClickUntilRef = useRef(0);
+  const actionWidth = confirming ? SWIPE_CONFIRM_WIDTH : SWIPE_ACTION_WIDTH;
+  const offset =
+    dragOffset ?? (props.open && !props.disabled ? -actionWidth : 0);
+
+  const close = () => {
+    setConfirming(false);
+    props.onOpenChange(false);
+  };
+
+  useEffect(() => {
+    if (!props.open) setConfirming(false);
+  }, [props.open]);
+
+  // Tap elsewhere or scroll: close the open row.
+  useEffect(() => {
+    if (!props.open || props.disabled) return;
+    const onPointerDown = (event: globalThis.PointerEvent) => {
+      if (
+        rowRef.current &&
+        event.target instanceof Node &&
+        !rowRef.current.contains(event.target)
+      ) {
+        setConfirming(false);
+        props.onOpenChange(false);
+      }
+    };
+    const onScroll = () => {
+      setConfirming(false);
+      props.onOpenChange(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("scroll", onScroll, {
+      passive: true,
+      capture: true,
+    });
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("scroll", onScroll, { capture: true });
+    };
+  }, [props.open, props.disabled, props.onOpenChange]);
+
+  const clampOffset = (raw: number) => {
+    if (raw > 0) return Math.min(raw * 0.2, 12);
+    if (raw < -actionWidth) {
+      return Math.max(-actionWidth + (raw + actionWidth) * 0.25, -actionWidth - 24);
+    }
+    return raw;
+  };
+
+  const endDrag = (event: PointerEvent<HTMLDivElement>, cancelled: boolean) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    dragRef.current = null;
+    if (drag.lock !== "horizontal") return;
+    // The click that follows a swipe must not open the stock detail.
+    suppressClickUntilRef.current = Date.now() + 400;
+    setDragOffset(null);
+    if (cancelled) {
+      if (!props.open) setConfirming(false);
+      return;
+    }
+    const dx = event.clientX - drag.startX;
+    const duration = Math.max(Date.now() - drag.startAt, 1);
+    const velocity = dx / duration;
+    const current = clampOffset(drag.baseOffset + dx);
+    const flickLeft = dx < -24 && velocity < -0.35;
+    const flickRight = dx > 24 && velocity > 0.35;
+    if (!flickRight && (current <= -SWIPE_ACTION_WIDTH / 2 || flickLeft)) {
+      props.onOpenChange(true);
+    } else {
+      close();
+    }
+  };
+
+  return (
+    <li ref={rowRef} className="relative overflow-hidden">
+      <button
+        type="button"
+        aria-label={confirming ? props.confirmAriaLabel : props.deleteAriaLabel}
+        disabled={props.disabled}
+        onFocus={() => {
+          if (!props.disabled) props.onOpenChange(true);
+        }}
+        onClick={() => {
+          if (!confirming) {
+            setConfirming(true);
+            return;
+          }
+          close();
+          props.onDelete();
+        }}
+        className="absolute inset-y-0 right-0 flex touch-manipulation items-center justify-center text-[15px] font-medium text-white transition-[width] duration-200 ease-out motion-reduce:transition-none"
+        style={{ width: actionWidth, backgroundColor: "#ff3b30" }}
+      >
+        {confirming ? "确认移出" : "删除"}
+      </button>
+      <div
+        className={`relative z-10 flex touch-pan-y select-none items-center gap-1 bg-[var(--surface)] pr-2 ${
+          dragOffset === null
+            ? "transition-transform duration-200 ease-out motion-reduce:transition-none"
+            : "transition-none"
+        }`}
+        style={{
+          transform: `translateX(${offset}px)`,
+          WebkitTouchCallout: "none",
+        }}
+        onPointerDown={(event: PointerEvent<HTMLDivElement>) => {
+          if (props.disabled || dragRef.current) return;
+          if (event.pointerType === "mouse" && event.button !== 0) return;
+          dragRef.current = {
+            pointerId: event.pointerId,
+            startX: event.clientX,
+            startY: event.clientY,
+            startAt: Date.now(),
+            baseOffset: props.open ? -actionWidth : 0,
+            lock: "none",
+          };
+        }}
+        onPointerMove={(event: PointerEvent<HTMLDivElement>) => {
+          const drag = dragRef.current;
+          if (!drag || drag.pointerId !== event.pointerId) return;
+          const dx = event.clientX - drag.startX;
+          const dy = event.clientY - drag.startY;
+          if (drag.lock === "none") {
+            if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
+              // Vertical-dominant: this is a scroll, never a swipe.
+              drag.lock = "vertical";
+              return;
+            }
+            if (
+              Math.abs(dx) > SWIPE_LOCK_PX &&
+              Math.abs(dx) > Math.abs(dy) * 1.5
+            ) {
+              drag.lock = "horizontal";
+              try {
+                event.currentTarget.setPointerCapture(event.pointerId);
+              } catch {
+                // Capture is best-effort; moves on the row still track.
+              }
+            } else {
+              return;
+            }
+          }
+          if (drag.lock === "horizontal") {
+            setDragOffset(clampOffset(drag.baseOffset + dx));
+          }
+        }}
+        onPointerUp={(event: PointerEvent<HTMLDivElement>) =>
+          endDrag(event, false)
+        }
+        onPointerCancel={(event: PointerEvent<HTMLDivElement>) =>
+          endDrag(event, true)
+        }
+        onClickCapture={(event: MouseEvent<HTMLDivElement>) => {
+          if (event.detail === 0) return; // keyboard activation
+          if (Date.now() < suppressClickUntilRef.current) {
+            // Click trailing a swipe: swallow it, keep the row as-is.
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
+          if (props.open && !props.disabled) {
+            // Tapping the open row closes it instead of opening detail.
+            event.preventDefault();
+            event.stopPropagation();
+            close();
+          }
+        }}
+      >
+        {props.children}
+      </div>
+    </li>
+  );
+}
+
 // ---- optimistic home-cache updates ----
 // Mutations update the cached home data immediately; the server call only
 // confirms. On failure the snapshot is restored and home is refetched.
@@ -1911,7 +2122,8 @@ function GroupPanel(props: {
   const [name, setName] = useState(group.name);
   const [nameError, setNameError] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  // Which member row is swiped open (one at a time).
+  const [openSwipeCode, setOpenSwipeCode] = useState<string | null>(null);
   const updatedAt = group.stocks
     .map((s) => s.favUpdatedAt)
     .filter((t): t is string => t !== null)
@@ -1954,7 +2166,10 @@ function GroupPanel(props: {
                     : `调整自选组 ${group.name} 股票顺序`
                 }
                 aria-pressed={sorting}
-                onClick={() => setSorting(!sorting)}
+                onClick={() => {
+                  setOpenSwipeCode(null);
+                  setSorting(!sorting);
+                }}
                 className="text-sm underline underline-offset-4"
                 style={{ color: sorting ? "var(--accent)" : "var(--dim)" }}
               >
@@ -2067,9 +2282,19 @@ function GroupPanel(props: {
             「{group.name}」里还没有股票。在上方搜索股票或 ETF，点「＋自选」选这个组加入；也可以在个股详情页加入。
           </p>
         ) : (
-          <ul className="mt-3 divide-y divide-[var(--border)] rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+          <ul className="mt-3 divide-y divide-[var(--border)] overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
             {group.stocks.map((stock, index) => (
-              <li key={stock.thscode} className="flex items-center gap-1 pr-2">
+              <SwipeDeleteRow
+                key={stock.thscode}
+                open={openSwipeCode === stock.thscode}
+                onOpenChange={(open) =>
+                  setOpenSwipeCode(open ? stock.thscode : null)
+                }
+                deleteAriaLabel={`把 ${stock.name} 移出自选组 ${group.name}`}
+                confirmAriaLabel={`确认把 ${stock.name} 移出自选组 ${group.name}`}
+                onDelete={() => props.onRemoveMember(stock)}
+                disabled={sorting}
+              >
                 <TapButton
                   ariaLabel={`查看 ${stock.name} ${stock.thscode} 的分析${stock.valuationTier ? `，估值${stock.valuationTier}` : ""}`}
                   onTap={() => {
@@ -2101,7 +2326,7 @@ function GroupPanel(props: {
                     </span>
                   </span>
                 </TapButton>
-                {sorting ? (
+                {sorting && (
                   <span className="flex shrink-0 gap-1">
                     <TapButton
                       ariaLabel={`在自选组 ${group.name} 中上移 ${stock.name}`}
@@ -2120,27 +2345,8 @@ function GroupPanel(props: {
                       ↓
                     </TapButton>
                   </span>
-                ) : confirmRemove === stock.thscode ? (
-                  <TapButton
-                    ariaLabel={`确认把 ${stock.name} 移出自选组 ${group.name}`}
-                    onTap={() => {
-                      setConfirmRemove(null);
-                      props.onRemoveMember(stock);
-                    }}
-                    className="shrink-0 rounded-full bg-[var(--accent)] px-3 py-1 text-xs text-[var(--on-accent)]"
-                  >
-                    确认移出
-                  </TapButton>
-                ) : (
-                  <TapButton
-                    ariaLabel={`把 ${stock.name} 移出自选组 ${group.name}`}
-                    onTap={() => setConfirmRemove(stock.thscode)}
-                    className="shrink-0 px-2 py-2 text-base leading-none text-[var(--dim)]"
-                  >
-                    ✕
-                  </TapButton>
                 )}
-              </li>
+              </SwipeDeleteRow>
             ))}
           </ul>
         )}
@@ -2150,7 +2356,7 @@ function GroupPanel(props: {
           。
           {sorting
             ? "点 ↑ ↓ 调整顺序，改完自动保存，排好点「完成排序」。"
-            : "名称旁标签为估值档位（低估/合理/偏高/高估，带「初」为初步判断），点任意一只看六模块分析（战略、业务、财务、护城河、风险、估值）。"}
+            : "名称旁标签为估值档位（低估/合理/偏高/高估，带「初」为初步判断），点任意一只看六模块分析（战略、业务、财务、护城河、风险、估值）；左滑一行可移出本组。"}
         </p>
       </section>
 
@@ -2182,7 +2388,8 @@ function HoldingsSection(props: {
   onOpen: (ref: StockRef) => void;
   onRemove: (stock: HomeStock) => void;
 }) {
-  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  // Which holding row is swiped open (one at a time).
+  const [openSwipeCode, setOpenSwipeCode] = useState<string | null>(null);
   const updatedAt = props.holdings
     .map((h) => h.favUpdatedAt)
     .filter((t): t is string => t !== null)
@@ -2222,9 +2429,18 @@ function HoldingsSection(props: {
           还没有持仓。在上方搜索股票或 ETF，点「＋持仓」加入，盘前简报和分析会优先关注它们。
         </p>
       ) : (
-        <ul className="mt-3 divide-y divide-[var(--border)] rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+        <ul className="mt-3 divide-y divide-[var(--border)] overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
           {props.holdings.map((stock) => (
-            <li key={stock.thscode} className="flex items-center gap-1 pr-2">
+            <SwipeDeleteRow
+              key={stock.thscode}
+              open={openSwipeCode === stock.thscode}
+              onOpenChange={(open) =>
+                setOpenSwipeCode(open ? stock.thscode : null)
+              }
+              deleteAriaLabel={`移出持仓 ${stock.name}`}
+              confirmAriaLabel={`确认移出持仓 ${stock.name}`}
+              onDelete={() => props.onRemove(stock)}
+            >
               <TapButton
                 ariaLabel={`查看持仓 ${stock.name} ${stock.thscode} 的分析${stock.valuationTier ? `，估值${stock.valuationTier}` : ""}`}
                 onTap={() => props.onOpen(toRef(stock))}
@@ -2254,34 +2470,14 @@ function HoldingsSection(props: {
                   </span>
                 </span>
               </TapButton>
-              {confirmRemove === stock.thscode ? (
-                <TapButton
-                  ariaLabel={`确认移出持仓 ${stock.name}`}
-                  onTap={() => {
-                    setConfirmRemove(null);
-                    props.onRemove(stock);
-                  }}
-                  className="shrink-0 rounded-full bg-[var(--accent)] px-3 py-1 text-xs text-[var(--on-accent)]"
-                >
-                  确认移出
-                </TapButton>
-              ) : (
-                <TapButton
-                  ariaLabel={`移出持仓 ${stock.name}`}
-                  onTap={() => setConfirmRemove(stock.thscode)}
-                  className="shrink-0 px-2 py-2 text-base leading-none text-[var(--dim)]"
-                >
-                  ✕
-                </TapButton>
-              )}
-            </li>
+            </SwipeDeleteRow>
           ))}
         </ul>
       )}
       <p className="pt-2 text-xs text-[var(--dim)]">
         数据由同花顺金融数据 API 提供
         {updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}
-        。名称旁标签为估值档位（低估/合理/偏高/高估，带「初」为初步判断，有分析时以分析档位为准）；点任意一只看六模块分析（战略、业务、财务、护城河、风险、估值），搜索可添加新持仓。
+        。名称旁标签为估值档位（低估/合理/偏高/高估，带「初」为初步判断，有分析时以分析档位为准）；点任意一只看六模块分析（战略、业务、财务、护城河、风险、估值），搜索可添加新持仓，左滑一行可移出持仓。
       </p>
     </section>
   );
