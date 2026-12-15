@@ -108,3 +108,8 @@
 ## Update 2026-12-15: 大A / 美股 capsule switch on the sector board
 - User request (with 市场魔方助手 reference screenshot): A股热门板块 and 美股板块 switchable via the top-right capsule design instead of stacking both groups.
 - Sector board header: title left, right side holds a 大A / 美股 segmented capsule (selected side gold-filled, `--segment-active` tokens, dark-mode variant) plus the existing 刷新 button. One group at a time in the same two-column grid; switching is local state only (no refetch, no scroll jump), date/source/领涨领跌/footer ETF note follow the selected group, and the choice persists in localStorage (`ge-gu-sector-market`, default 大A). No data or server change.
+
+## Update 2026-12-15: concise six-module analysis （精简版 v3)
+- User feedback: 个股分析模块数据太冗余，精简一点，不确定的点不用标注。 ANALYSIS_FRAMEWORK_VERSION 2→3; v2 caches auto-regenerate on open (old copy stays visible, already rendered in the concise layout).
+- Generation: each module only its 1-3 key points (facts 1-2条 ≤70字，关键数字只保留日期/报告期、不罗列来源全称；interpretation 一句 ≤90字不复述数字）; openQuestions fixed empty — no 待验证问题/不确定/查不到 labels, unverified points are simply omitted; same number appears once across the piece. Companion fields shortened too (verdict ≤50字， bigNews ≤200字， valuation ≤350字， riskAnalysis ≤250字， risks 1-3条， fairValue basis ≤180字， sector comparison ≤150字）. Target ~half the previous length, readable in ~1.5 phone screens. Verdict-first, red risk highlight, valuation tier + fair-value range unchanged.
+- Display: no 事实/解读 subheads, no overlay line, no duplicated 风险点 list or 走势背景 under the modules; facts capped at 3 in render. saveAnalysis enforces the shape server-side (strips openQuestions, caps facts 3/module and risks 3) whatever the agent writes.

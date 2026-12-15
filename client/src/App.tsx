@@ -4033,12 +4033,12 @@ function VerdictCard(props: {
               有 {a.risks.length} 条风险点，点开分析查看
             </button>
           )}
-          {(a.valuationStandard < 2 || a.frameworkVersion < 2) && (
+          {(a.valuationStandard < 2 || a.frameworkVersion < 3) && (
             <p className="flex items-center gap-2 pt-3 text-sm text-[var(--dim)]">
               {props.loading && <Spinner label="分析生成中" />}
               {props.loading
-                ? "这是上一版分析，正在按六模块框架重新生成…"
-                : "这是上一版分析，重新分析后按六模块框架更新。"}
+                ? "这是上一版分析，正在按精简版重新生成…"
+                : "这是上一版分析，重新分析后按精简版更新。"}
             </p>
           )}
         </>
@@ -4048,7 +4048,7 @@ function VerdictCard(props: {
           className="flex items-center gap-2 pt-3 text-sm leading-relaxed text-[var(--dim)]"
         >
           <Spinner label="分析生成中" />
-          Muse 分析生成中：按六模块框架梳理战略、业务、财务、护城河、风险与估值，通常需要几分钟…
+          Muse 分析生成中：精简版六模块（战略、业务、财务、护城河、风险、估值），通常需要几分钟…
         </p>
       ) : props.error ? (
         <div className="pt-3">
@@ -4159,7 +4159,7 @@ function AnalysisSection(props: {
           className="flex items-center gap-2 pt-3 text-sm leading-relaxed text-[var(--dim)]"
         >
           <Spinner label="分析生成中" />
-          Muse 正在按六模块框架梳理战略、业务、财务、护城河、风险催化剂与估值，并核对板块同行、股东户数和营收构成，通常需要几分钟…
+          Muse 正在生成精简版六模块分析，并核对板块同行、股东户数和营收构成，通常需要几分钟…
         </p>
       )}
       {props.loading && a && (
@@ -4198,14 +4198,11 @@ function AnalysisSection(props: {
           )}
           {research && (
             <>
-              {(research.companyType || research.overlay) && (
+              {research.companyType && (
                 <p className="pt-3 text-sm leading-relaxed text-[var(--dim)]">
-                  {research.companyType && (
-                    <span className="font-semibold text-[var(--text)]">
-                      公司类型：{research.companyType}
-                    </span>
-                  )}
-                  {research.overlay ? ` · ${research.overlay}` : ""}
+                  <span className="font-semibold text-[var(--text)]">
+                    公司类型：{research.companyType}
+                  </span>
                 </p>
               )}
               {research.modules.map((mod, i) => {
@@ -4214,7 +4211,7 @@ function AnalysisSection(props: {
                   <div
                     key={mod.key}
                     className={
-                      isRisk ? "mt-4 rounded-xl border p-3.5" : "pt-5"
+                      isRisk ? "mt-4 rounded-xl border p-3.5" : "pt-4"
                     }
                     style={
                       isRisk
@@ -4241,63 +4238,20 @@ function AnalysisSection(props: {
                       )}
                     </div>
                     {mod.facts.length > 0 && (
-                      <>
-                        <h4 className="pt-2 text-xs font-semibold tracking-wide text-[var(--dim)]">
-                          事实
-                        </h4>
-                        <ul className="list-disc space-y-1 pl-5 pt-1 text-base leading-relaxed">
-                          {mod.facts.map((fact) => (
-                            <li key={fact}>{fact}</li>
-                          ))}
-                        </ul>
-                      </>
+                      <ul className="list-disc space-y-1 pl-5 pt-1.5 text-base leading-relaxed">
+                        {mod.facts.slice(0, 3).map((fact) => (
+                          <li key={fact}>{fact}</li>
+                        ))}
+                      </ul>
                     )}
                     {mod.interpretation && (
-                      <>
-                        <h4 className="pt-3 text-xs font-semibold tracking-wide text-[var(--dim)]">
-                          解读
-                        </h4>
-                        <p className="pt-1 text-base leading-relaxed">
-                          {mod.interpretation}
-                        </p>
-                      </>
-                    )}
-                    {mod.openQuestions.length > 0 && (
-                      <>
-                        <h4 className="pt-3 text-xs font-semibold tracking-wide text-[var(--dim)]">
-                          待验证问题
-                        </h4>
-                        <ul className="space-y-1 pt-1 text-sm leading-relaxed text-[var(--dim)]">
-                          {mod.openQuestions.map((q) => (
-                            <li key={q}>？{q}</li>
-                          ))}
-                        </ul>
-                      </>
-                    )}
-                    {isRisk && riskList && (
-                      <>
-                        <h4
-                          className="pt-3 text-sm font-bold"
-                          style={{ color: "var(--risk)" }}
-                        >
-                          风险点
-                        </h4>
-                        {riskList}
-                      </>
+                      <p className="pt-1.5 text-base leading-relaxed">
+                        {mod.interpretation}
+                      </p>
                     )}
                   </div>
                 );
               })}
-              {a.trendBrief && (
-                <div className="pt-5">
-                  <h3 className="text-sm font-semibold text-[var(--dim)]">
-                    走势背景
-                  </h3>
-                  <p className="pt-1 text-base leading-relaxed">
-                    {a.trendBrief}
-                  </p>
-                </div>
-              )}
             </>
           )}
           {!research && blocks.map(([title, text]) => {
@@ -4375,14 +4329,9 @@ function AnalysisSection(props: {
           )}
           <p className="pt-4 text-xs leading-relaxed text-[var(--dim)]">
             分析生成于 {fmtDateTime(a.generatedAt)}
-            {a.dataTime ? ` · 行情数据时间 ${a.dataTime}` : ""}，基于同花顺金融数据
-            API 的行情、估值、财报与新闻，板块/股东/营收构成另注公开来源。
-            {research
-              ? "按六模块框架（战略/业务/财务/护城河/风险催化剂/估值）组织，事实与解读分开；估值按板块可比为主、PEG 校准的口径判断。"
-              : a.frameworkVersion >= 2
-                ? "估值按板块可比为主、PEG 校准的口径判断。"
-                : "本版为旧框架，打开时会自动按六模块框架重新生成。"}
-            仅供参考，不构成投资建议。
+            {a.dataTime ? ` · 行情数据时间 ${a.dataTime}` : ""}
+            ，数据来自同花顺金融数据 API 与公开来源；估值按板块可比为主、PEG
+            校准判断。仅供参考，不构成投资建议。
           </p>
         </>
       )}
