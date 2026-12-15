@@ -2340,9 +2340,11 @@ function BriefingBody({ body }: { body: string }) {
 // （图标+板块名+涨跌幅，红涨绿跌 ▲▼), switching is in place (no refetch,
 // no scroll jump) and the last choice is remembered on this device.
 // During a market's session its group shows today's intraday moves
-// （盘中·今日 badge + update time, server cache 5 minutes, this query
-// re-checks every 5 minutes while intraday); outside the session it
-// shows the last completed close （上一交易日 / 隔夜， cache a few hours).
+// (server cache 5 minutes, this query re-checks every 5 minutes while
+// intraday); outside the session it shows the last completed close
+// （上一交易日 / 隔夜， cache a few hours). A status badge beside the
+// module title states the visible group's session + trade date
+// （盘中 pulsing green / 午间休市 / 今日收盘 / 上一交易日 grey).
 // Opening the page only starts a fetch job when the cache is stale, and
 // the previous board stays visible while a refresh runs.
 type SectorMarket = "a" | "us";
@@ -2464,10 +2466,81 @@ function SectorBoardsSection() {
         : "上一交易日";
   const usLabel =
     board && board.us.mode === "intraday" ? "盘中·今日（美东）" : "隔夜";
+  // Prominent status badge beside the module title: which session the
+  // visible group's numbers belong to, with the trade date, following
+  // the 大A/美股 switch. 盘中 gets a pulsing green dot; 午间休市 amber,
+  // 今日收盘 blue, 上一交易日 grey.
+  const statusGroup = board ? (market === "a" ? board.aShare : board.us) : null;
+  // 今日收盘 is A股-only (close dated today in China); a US close is
+  // always the previous session from China, so it reads 上一交易日.
+  const statusKind: "intraday" | "lunch" | "closed-today" | "prev-day" | null =
+    !statusGroup
+      ? null
+      : statusGroup.mode === "intraday"
+        ? market === "a" && aLunch
+          ? "lunch"
+          : "intraday"
+        : market === "a" && statusGroup.tradeDate === todayCst
+          ? "closed-today"
+          : "prev-day";
+  const statusText =
+    statusKind === null || !statusGroup
+      ? null
+      : `${
+          statusKind === "intraday"
+            ? "盘中"
+            : statusKind === "lunch"
+              ? "午间休市"
+              : statusKind === "closed-today"
+                ? "今日收盘"
+                : "上一交易日"
+        }${statusGroup.tradeDate ? ` · ${fmtTradeDate(statusGroup.tradeDate)}` : ""}`;
+  const statusStyle =
+    statusKind === "intraday"
+      ? {
+          color: "var(--tier-low)",
+          backgroundColor: "var(--tier-low-bg)",
+          border: "1px solid var(--tier-low)",
+        }
+      : statusKind === "lunch"
+        ? {
+            color: "var(--tier-high)",
+            backgroundColor: "var(--tier-high-bg)",
+            border: "1px solid var(--tier-high)",
+          }
+        : statusKind === "closed-today"
+          ? {
+              color: "var(--tier-fair)",
+              backgroundColor: "var(--tier-fair-bg)",
+              border: "1px solid var(--tier-fair)",
+            }
+          : {
+              color: "var(--dim)",
+              backgroundColor: "var(--surface-alt)",
+              border: "1px solid var(--border)",
+            };
   return (
     <section className="pt-8" aria-label="热门板块涨跌">
-      <div className="flex items-center justify-between gap-2">
-        <h2 className="shrink-0 text-lg font-semibold">热门板块涨跌</h2>
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="shrink-0 text-lg font-semibold">热门板块涨跌</h2>
+          {statusText && (
+            <span
+              role="status"
+              aria-label={`当前板块数据状态：${statusText}`}
+              className="flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[13px] font-semibold"
+              style={statusStyle}
+            >
+              {statusKind === "intraday" && (
+                <span aria-hidden="true" className="relative flex h-2 w-2">
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-current opacity-60 motion-reduce:animate-none" />
+                  <span className="relative inline-flex h-2 w-2 rounded-full bg-current" />
+                </span>
+              )}
+              {statusText}
+            </span>
+          )}
+        </div>
         <div className="flex shrink-0 items-center gap-2">
           <div
             role="group"
@@ -2572,7 +2645,6 @@ function SectorBoardsSection() {
               dateLabel={aLabel}
               group={board.aShare}
               updatedAt={board.fetchedAt}
-              badge={aLunch ? "午休" : "盘中"}
             />
           ) : (
             <SectorGroup
@@ -2627,7 +2699,6 @@ function SectorGroup(props: {
   dateLabel: string;
   group: SectorGroupData;
   updatedAt: string;
-  badge?: string;
 }) {
   const { group } = props;
   const intraday = group.mode === "intraday";
@@ -2646,26 +2717,12 @@ function SectorGroup(props: {
   return (
     <div className="pt-5">
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-        <h3 className="flex items-center gap-2 text-base font-semibold">
-          {props.title}
-          {intraday && (
-            <span
-              className="rounded-full px-2 py-0.5 text-xs font-semibold"
-              style={{
-                color: "var(--risk)",
-                backgroundColor: "var(--risk-bg)",
-                border: "1px solid var(--risk-border)",
-              }}
-            >
-              ● {props.badge ?? "盘中"}
-            </span>
-          )}
-        </h3>
-        <span className="text-sm text-[var(--dim)]">
-          {props.dateLabel}
-          {group.tradeDate ? ` · ${fmtTradeDate(group.tradeDate)}` : ""}
-          {intraday ? ` · 更新于 ${fmtTime(props.updatedAt)}` : ""}
-        </span>
+        <h3 className="text-base font-semibold">{props.title}</h3>
+        {intraday && (
+          <span className="text-sm text-[var(--dim)]">
+            更新于 {fmtTime(props.updatedAt)}
+          </span>
+        )}
       </div>
       {leader && laggard && leader.code !== laggard.code && (
         <p className="pt-1 text-sm text-[var(--dim)]">
