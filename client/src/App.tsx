@@ -3891,8 +3891,9 @@ function ValuationTierBanner(props: {
 // ---- 稳健推荐与依据 (conservative recommendation + basis) ----
 // Graded server-side from real technical indicators (MACD / Bollinger
 // reclaim / 神奇九转 / volume / turnover rate / OBV / ATR / MAs from
-// forward-adjusted daily bars; OBV 上升 and ATR 收缩 are backtest-
-// validated bonus items only, never grading conditions),
+// forward-adjusted daily bars; OBV/ATR are reference-only — the
+// 2026-12-15 holdings retest did not validate their gain — never
+// grading conditions),
 // the last 5 days of notices, sector-board strength and the valuation
 // tier above. 可分批关注 requires all five conditions; anything less
 // is 等待确认/观望 with the missing conditions and trigger prices, and
@@ -3928,7 +3929,7 @@ function RecommendationSection(props: {
   return (
     <Section
       title="稳健推荐与依据"
-      subtitle="五项全满足才分批关注 · OBV/ATR 只加分"
+      subtitle="五项全满足才分批关注 · OBV/ATR 仅参考"
     >
       {!rec ? (
         <p
