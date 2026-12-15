@@ -1,0 +1,5 @@
+CREATE TABLE sector_boards (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  payload TEXT NOT NULL,
+  fetched_at INTEGER NOT NULL
+);

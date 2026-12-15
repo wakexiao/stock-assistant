@@ -40,7 +40,7 @@ export const detailCache = sqliteTable("detail_cache", {
 // results back through the save actions.
 export const fetchJobs = sqliteTable("fetch_jobs", {
   id: integer("id").primaryKey({ autoIncrement: true }),
-  kind: text("kind", { enum: ["search", "detail", "favorites", "holdings", "analysis", "briefing", "group-briefing"] }).notNull(),
+  kind: text("kind", { enum: ["search", "detail", "favorites", "holdings", "analysis", "briefing", "group-briefing", "sectors"] }).notNull(),
   jobKey: text("job_key").notNull(),
   status: text("status", { enum: ["pending", "done", "failed"] })
     .notNull()
@@ -110,6 +110,15 @@ export const groupBriefings = sqliteTable("group_briefings", {
   generatedAt: integer("generated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
+});
+
+// Latest sector board snapshot (A股热门板块上一交易日涨跌 + 美股板块
+// 隔夜涨跌), one row per fetch; the newest row is served from cache so
+// opening the home page does not re-hit 同花顺 / Yahoo every time.
+export const sectorBoards = sqliteTable("sector_boards", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  payload: text("payload").notNull(),
+  fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
 });
 
 export const meta = sqliteTable("meta", {

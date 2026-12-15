@@ -1,5 +1,5 @@
 {
-  "description": "炒股小助手： holdings-first stock analysis with live 同花顺 quotes, per-stock Muse analysis (major news, valuation, risks), a three-section pre-market briefing （市场研判 / 重要资讯 / 持仓动向）, plus search, favorites and recent views.",
+  "description": "炒股小助手： holdings-first stock analysis with live 同花顺 quotes, per-stock Muse analysis (major news, valuation, risks), a three-section pre-market briefing （市场研判 / 重要资讯 / 持仓动向）, a hot-sector board below the briefing (A股热门板块上一交易日涨跌 from 同花顺 concept/industry indices + 美股板块隔夜涨跌 from Yahoo Finance sector/theme ETF proxies), plus search, watchlist groups and recent views.",
   "entry": "client/dist/index.html",
   "name": "炒股小助手",
   "platformVersion": 33,

@@ -23,6 +23,11 @@ const VALUATION_FRESH_MS = 6 * 60 * 60 * 1000;
 const SEARCH_CACHE_MS = 24 * 60 * 60 * 1000;
 const JOB_STALE_MS = 10 * 60 * 1000;
 const ANALYSIS_FRESH_MS = 12 * 60 * 60 * 1000;
+// Sector board （热门板块涨跌） freshness: A股上一交易日 + 美股隔夜收盘
+// only change once a day each, so a few hours of cache spares both the
+// 同花顺 daily quota and Yahoo; a new Asia/Shanghai day always refetches
+// (the US close lands ~05:00 CST, inside the same CST morning).
+const SECTOR_FRESH_MS = 3 * 60 * 60 * 1000;
 // Valuation methodology version. v1 used PEG 0.8-1.2 as "fair", which
 // labeled most A-shares 高估. v2 (equity_research skill, adapted from
 // anthropics/financial-services): trading comps vs sector median/peers
@@ -307,6 +312,31 @@ const briefingOut = z.object({
   body: z.string(),
   source: z.string(),
   generatedAt: z.string(),
+});
+
+// Sector board below the pre-market briefing: A股热门板块上一交易日涨跌
+// (同花顺概念/行业指数日线） + 美股板块隔夜涨跌 (Yahoo Finance 主题/板块
+// ETF 代理日线，同花顺公开 API 无美股板块接口）. Each group carries its
+// own trade date, source label and error so a partial failure renders
+// honestly instead of blanking the whole module.
+const sectorItem = z.object({
+  name: z.string().max(40),
+  icon: z.string().max(8),
+  // 同花顺指数代码 (885728.TI) or US ETF ticker (AIQ).
+  code: z.string().max(16),
+  // The actual index / ETF behind the display name, shown on the tile.
+  indexName: z.string().max(80),
+  changePct: num,
+});
+const sectorGroup = z.object({
+  tradeDate: z.string().max(20).nullable(),
+  source: z.string().max(200),
+  error: z.string().max(500).nullable(),
+  items: z.array(sectorItem).max(40),
+});
+const sectorBoardPayload = z.object({
+  aShare: sectorGroup,
+  us: sectorGroup,
 });
 
 // ---- valuation tier for list badges ----
@@ -886,6 +916,47 @@ export const Actions = {
     },
   }),
 
+  getSectorBoards: defineAction({
+    description:
+      "Returns the sector board shown below the pre-market briefing: A股热门板块上一交易日涨跌 from 同花顺 concept/industry index daily bars, and 美股板块隔夜涨跌 from Yahoo Finance sector/theme ETF proxies, each group labeled with its trade date and source. Serves the cached snapshot when fresh (same Asia/Shanghai day, under 3 hours); otherwise starts a background fetch job to poll with getJob, returning the stale snapshot meanwhile when one exists.",
+    request: z.object({ force: z.boolean().default(false) }),
+    response: z.object({
+      status: jobStatus,
+      jobId: z.number().nullable(),
+      board: sectorBoardPayload
+        .extend({ fetchedAt: z.string() })
+        .nullable(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.sectorBoards)
+        .orderBy(desc(schema.sectorBoards.id))
+        .limit(1);
+      const hit = rows[0];
+      const board = hit
+        ? {
+            ...sectorBoardPayload.parse(JSON.parse(hit.payload)),
+            fetchedAt: hit.fetchedAt.toISOString(),
+          }
+        : null;
+      const fresh =
+        hit &&
+        !args.force &&
+        Date.now() - hit.fetchedAt.getTime() < SECTOR_FRESH_MS &&
+        cstDateKey(hit.fetchedAt) === cstDateKey(new Date());
+      if (fresh) {
+        return { status: "done" as const, jobId: null, board, error: null };
+      }
+      const job = await startJob(ctx, "sectors", cstDateKey(new Date()), (jobId) =>
+        sectorTaskMessage(jobId),
+      );
+      return { status: job.status, jobId: job.id, board, error: job.error };
+    },
+  }),
+
   clearRecent: defineAction({
     description: "Clears recently viewed stocks that are not holdings or in a watchlist group.",
     request: z.object({}),
@@ -1383,6 +1454,46 @@ export const Actions = {
       return { ok: true, id: inserted?.id ?? 0 };
     },
   }),
+
+  saveSectorBoards: defineAction({
+    description:
+      "Saves the sector board snapshot fetched by the background agent (A股热门板块上一交易日涨跌 from 同花顺, 美股板块隔夜涨跌 from Yahoo Finance ETF proxies; payloadFile is base64 JSON via $file).",
+    request: z.object({
+      jobId: z.number().int().positive(),
+      payloadFile: z.string().min(1),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const job = await requireJob(ctx, args.jobId, "sectors");
+      const raw = decodePayload(args.payloadFile) as { error?: string };
+      if (raw && typeof raw === "object" && raw.error) {
+        await finishJob(ctx, job.id, raw.error);
+        return { ok: false };
+      }
+      const payload = sectorBoardPayload.parse(raw);
+      const hasData =
+        payload.aShare.items.some((i) => i.changePct !== null) ||
+        payload.us.items.some((i) => i.changePct !== null);
+      if (!hasData) {
+        // Keep the previous snapshot rather than overwriting it with an
+        // empty board; the client shows the failure next to the old data.
+        await finishJob(
+          ctx,
+          job.id,
+          payload.aShare.error ?? payload.us.error ?? "板块数据未返回结果",
+        );
+        return { ok: false };
+      }
+      await db.insert(schema.sectorBoards).values({
+        payload: JSON.stringify(payload),
+        fetchedAt: new Date(),
+      });
+      await finishJob(ctx, job.id, null);
+      ctx.invalidateQueries(["sector-boards"]);
+      return { ok: true };
+    },
+  }),
 } satisfies ActionsModule;
 
 // Shared price-refresh starter. Skips when every price is fresh, and
@@ -1653,7 +1764,7 @@ async function syncFavoriteFlag(ctx: Ctx, thscode: string) {
 
 // ---- jobs ----
 
-type JobKind = "search" | "detail" | "favorites" | "holdings" | "analysis" | "briefing" | "group-briefing";
+type JobKind = "search" | "detail" | "favorites" | "holdings" | "analysis" | "briefing" | "group-briefing" | "sectors";
 const SAVE_ACTION: Record<JobKind, string> = {
   search: "saveSearchResults",
   detail: "saveStockDetail",
@@ -1662,6 +1773,7 @@ const SAVE_ACTION: Record<JobKind, string> = {
   analysis: "saveAnalysis",
   briefing: "saveBriefing",
   "group-briefing": "saveGroupBriefing",
+  sectors: "saveSectorBoards",
 };
 
 async function startJob(
@@ -2279,6 +2391,202 @@ print("saved", OUT)
     script,
     "```",
   ].join("\n");
+}
+
+// ---- sector board （热门板块涨跌） ----
+// Display order mirrors the user's reference screenshot （两列卡片网格，
+// 图标+板块名+涨跌幅）. A股 codes verified against the 同花顺 catalog
+// (tag=cn_concept / industry) on 2026-12-15; the tile shows the actual
+// index name under the display name so AI算力→人工智能 is never hidden.
+// 美股 has no 同花顺 sector endpoint, so each theme is proxied by a
+// liquid US-listed sector/theme ETF from Yahoo Finance public daily
+// bars (spark batch endpoint, chart endpoint as fallback), labeled as
+// ETF 代理 on the page with the ticker on every tile.
+const A_SHARE_SECTORS = [
+  { name: "AI算力", icon: "🧠", code: "885728.TI", indexName: "人工智能" },
+  { name: "CPO", icon: "💡", code: "886033.TI", indexName: "共封装光学(CPO)" },
+  { name: "半导体", icon: "🔬", code: "881121.TI", indexName: "半导体（行业）" },
+  { name: "存储", icon: "💾", code: "886042.TI", indexName: "存储芯片" },
+  { name: "机器人", icon: "🤖", code: "886069.TI", indexName: "人形机器人" },
+  { name: "云计算", icon: "☁️", code: "885362.TI", indexName: "云计算" },
+  { name: "商业航天", icon: "🚀", code: "886078.TI", indexName: "商业航天" },
+  { name: "自动驾驶", icon: "🚗", code: "885736.TI", indexName: "无人驾驶" },
+  { name: "核电", icon: "⚛️", code: "885571.TI", indexName: "核电" },
+  { name: "电网", icon: "⚡", code: "885311.TI", indexName: "智能电网" },
+  { name: "军工", icon: "🛡️", code: "885700.TI", indexName: "军工" },
+  { name: "新能源车", icon: "🔋", code: "885431.TI", indexName: "新能源汽车" },
+  { name: "光伏", icon: "☀️", code: "885531.TI", indexName: "光伏概念" },
+  { name: "锂电池", icon: "🔌", code: "885710.TI", indexName: "锂电池概念" },
+  { name: "银行", icon: "🏦", code: "881155.TI", indexName: "银行（行业）" },
+  { name: "创新药", icon: "💊", code: "886015.TI", indexName: "创新药" },
+  { name: "油气", icon: "🛢️", code: "881107.TI", indexName: "油气开采及服务" },
+  { name: "黄金", icon: "🥇", code: "885530.TI", indexName: "黄金概念" },
+];
+const US_SECTORS = [
+  { name: "AI算力", icon: "🧠", code: "AIQ", indexName: "Global X 人工智能与科技 ETF" },
+  { name: "半导体", icon: "🔬", code: "SMH", indexName: "VanEck 半导体 ETF" },
+  { name: "存储", icon: "💾", code: "DRAM", indexName: "Roundhill Memory ETF" },
+  { name: "机器人", icon: "🤖", code: "BOTZ", indexName: "Global X 机器人与人工智能 ETF" },
+  { name: "云计算", icon: "☁️", code: "SKYY", indexName: "First Trust 云计算 ETF" },
+  { name: "商业航天", icon: "🚀", code: "UFO", indexName: "Procure 太空 ETF" },
+  { name: "自动驾驶", icon: "🚗", code: "DRIV", indexName: "Global X 自动驾驶与电动车 ETF" },
+  { name: "核电", icon: "⚛️", code: "NLR", indexName: "VanEck 铀与核能 ETF" },
+  { name: "电网", icon: "⚡", code: "GRID", indexName: "First Trust 智能电网 ETF" },
+  { name: "军工", icon: "🛡️", code: "ITA", indexName: "iShares 航空航天与国防 ETF" },
+  { name: "新能源", icon: "🔋", code: "ICLN", indexName: "iShares 全球清洁能源 ETF" },
+  { name: "光伏", icon: "☀️", code: "TAN", indexName: "Invesco 太阳能 ETF" },
+  { name: "锂电池", icon: "🔌", code: "LIT", indexName: "Global X 锂与电池科技 ETF" },
+  { name: "银行金融", icon: "🏦", code: "XLF", indexName: "金融 SPDR ETF" },
+  { name: "生物医药", icon: "💊", code: "XBI", indexName: "SPDR 生物科技 ETF" },
+  { name: "能源", icon: "🛢️", code: "XLE", indexName: "能源 SPDR ETF" },
+  { name: "铜/有色", icon: "🟠", code: "COPX", indexName: "Global X 铜矿 ETF" },
+  { name: "黄金", icon: "🥇", code: "GLD", indexName: "SPDR 黄金 ETF" },
+];
+
+function cstDateKey(date: Date): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+  }).format(date);
+}
+
+// A股：上一交易日 = daily bars strictly before today (Asia/Shanghai), so
+// an intraday bar never masquerades as yesterday. 美股：隔夜 = the most
+// recent completed US session; a same-day (ET) bar before the 16:00 ET
+// close is dropped. One group failing never blocks the other.
+function sectorTaskMessage(jobId: number): string {
+  const script = `${PY_COMMON}
+import datetime, time, urllib.request
+
+A_SECTORS = ${JSON.stringify(A_SHARE_SECTORS)}
+US_SECTORS = ${JSON.stringify(US_SECTORS)}
+CST = datetime.timezone(datetime.timedelta(hours=8))
+
+def a_share_group():
+    items = [dict(s, changePct=None) for s in A_SECTORS]
+    by_code = {i["code"]: i for i in items}
+    today = datetime.datetime.now(CST).date()
+    now_ms = int(time.time() * 1000)
+    start_ms = now_ms - 25 * 86400 * 1000
+    trade_dates = []
+    errors = []
+    codes = [s["code"] for s in A_SECTORS]
+    for i in range(0, len(codes), 10):
+        batch = codes[i:i + 10]
+        try:
+            data = call("/api/a-share-index/prices/historical-batch?thscodes=%s&interval=1d&start=%d&end=%d" % (",".join(batch), start_ms, now_ms))
+        except Exception as e:
+            errors.append(str(e))
+            continue
+        for group in data.get("item") or []:
+            code = group.get("thscode")
+            bars = []
+            for b in group.get("item") or []:
+                if b.get("close_price") is None or not b.get("date_ms"):
+                    continue
+                day = datetime.datetime.fromtimestamp(b["date_ms"] / 1000, CST).date()
+                if day < today:
+                    bars.append((day, b["close_price"]))
+            bars.sort()
+            if len(bars) >= 2 and code in by_code and bars[-2][1]:
+                by_code[code]["changePct"] = round((bars[-1][1] / bars[-2][1] - 1) * 100, 4)
+                trade_dates.append(bars[-1][0])
+    error = None
+    if errors and not trade_dates:
+        error = "同花顺板块指数取数失败：" + errors[0]
+    elif errors:
+        error = "部分板块取数失败，下方为已取到的部分。"
+    return {
+        "tradeDate": max(trade_dates).isoformat() if trade_dates else None,
+        "source": "同花顺金融数据 API（概念/行业指数日线）",
+        "error": error,
+        "items": items,
+    }
+
+def yahoo_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def us_change(resp):
+    # resp: one chart/spark response with timestamp + daily closes.
+    meta = resp.get("meta") or {}
+    offset = meta.get("gmtoffset")
+    if offset is None:
+        offset = -5 * 3600
+    tz = datetime.timezone(datetime.timedelta(seconds=offset))
+    stamps = resp.get("timestamp") or []
+    closes = ((resp.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+    bars = []
+    for ts, close in zip(stamps, closes):
+        if close:
+            bars.append((datetime.datetime.fromtimestamp(ts, tz), close))
+    bars.sort(key=lambda x: x[0])
+    now_et = datetime.datetime.now(tz)
+    # Drop today's still-open session: 隔夜 means the last completed close.
+    while bars and bars[-1][0].date() >= now_et.date() and now_et.hour < 16:
+        bars.pop()
+    if len(bars) < 2 or not bars[-2][1]:
+        return None, None
+    change = round((bars[-1][1] / bars[-2][1] - 1) * 100, 4)
+    return change, bars[-1][0].date()
+
+def us_group():
+    items = [dict(s, changePct=None) for s in US_SECTORS]
+    by_code = {i["code"]: i for i in items}
+    trade_dates = []
+    symbols = ",".join(s["code"] for s in US_SECTORS)
+    spark_error = None
+    try:
+        data = yahoo_json("https://query1.finance.yahoo.com/v7/finance/spark?symbols=%s&range=10d&interval=1d" % symbols)
+        for entry in data.get("spark", {}).get("result") or []:
+            code = entry.get("symbol")
+            responses = entry.get("response") or []
+            if code in by_code and responses:
+                change, day = us_change(responses[0])
+                if change is not None:
+                    by_code[code]["changePct"] = change
+                    trade_dates.append(day)
+    except Exception as e:
+        spark_error = str(e)
+    # Per-ticker chart fallback for anything the batch missed.
+    for item in items:
+        if item["changePct"] is not None:
+            continue
+        try:
+            data = yahoo_json("https://query1.finance.yahoo.com/v8/finance/chart/%s?range=10d&interval=1d" % item["code"])
+            result = (data.get("chart", {}).get("result") or [None])[0]
+            if result:
+                change, day = us_change(result)
+                if change is not None:
+                    item["changePct"] = change
+                    trade_dates.append(day)
+        except Exception:
+            pass
+    error = None
+    if not trade_dates:
+        error = "Yahoo Finance 美股 ETF 行情取数失败" + (("：" + spark_error) if spark_error else "。")
+    elif any(i["changePct"] is None for i in items):
+        error = "个别美股 ETF 未取到行情，显示为 --。"
+    return {
+        "tradeDate": max(trade_dates).isoformat() if trade_dates else None,
+        "source": "Yahoo Finance 公开行情（主题/板块 ETF 代理）",
+        "error": error,
+        "items": items,
+    }
+
+payload = {}
+try:
+    payload["aShare"] = a_share_group()
+except Exception as e:
+    payload["aShare"] = {"tradeDate": None, "source": "同花顺金融数据 API（概念/行业指数日线）", "error": "A股板块取数失败：" + str(e), "items": [dict(s, changePct=None) for s in A_SECTORS]}
+try:
+    payload["us"] = us_group()
+except Exception as e:
+    payload["us"] = {"tradeDate": None, "source": "Yahoo Finance 公开行情（主题/板块 ETF 代理）", "error": "美股板块取数失败：" + str(e), "items": [dict(s, changePct=None) for s in US_SECTORS]}
+save(payload)
+print("saved", OUT)
+`;
+  return `${taskPreamble(jobId, "saveSectorBoards", "取 A股热门板块上一交易日涨跌（同花顺概念/行业指数日线）和美股板块隔夜涨跌（Yahoo Finance 主题/板块 ETF 日线）")}\n${script}\`\`\``;
 }
 
 // Latest report period whose disclosure deadline has passed (Asia/Shanghai),

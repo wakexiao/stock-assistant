@@ -12,6 +12,10 @@ type Detail = NonNullable<ApiResponse<typeof api, "getStockDetail">["detail"]>;
 type SearchItem = ApiResponse<typeof api, "searchStocks">["items"][number];
 type Analysis = NonNullable<ApiResponse<typeof api, "getAnalysis">["analysis"]>;
 type Briefing = NonNullable<Home["latestBriefing"]>;
+type SectorBoard = NonNullable<
+  ApiResponse<typeof api, "getSectorBoards">["board"]
+>;
+type SectorGroupData = SectorBoard["aShare"];
 type WatchlistGroup = Home["groups"][number];
 type TabKey = "holdings" | "recent" | number;
 
@@ -1558,6 +1562,7 @@ export function App() {
               onGenerate={() => generateBriefing.mutate()}
               emptyText="还没有简报。交易日盘前会定时推送一期到聊天并同步到这里：市场研判、重要资讯、持仓动向三段，没变化的持仓不点名。也可以点「生成一期」现在就生成。"
             />
+            <SectorBoardsSection />
           </>
         ) : effectiveTab === "recent" ? (
           <StockList
@@ -1648,7 +1653,8 @@ export function App() {
         )}
 
         <footer className="pt-10 text-xs leading-relaxed text-[var(--dim)]">
-          数据由同花顺金融数据 API 提供，行情可能有延迟。页面内容仅供参考，不构成投资建议。
+          A股数据由同花顺金融数据 API 提供，美股板块为 Yahoo Finance
+          主题/板块 ETF 代理行情，行情可能有延迟。页面内容仅供参考，不构成投资建议。
         </footer>
       </main>
     </div>
@@ -2311,6 +2317,292 @@ function BriefingBody({ body }: { body: string }) {
       })}
     </div>
   );
+}
+
+// 热门板块涨跌， below the pre-market briefing: A股热门板块上一交易日
+// 涨跌 （同花顺概念/行业指数） + 美股板块隔夜涨跌 (Yahoo Finance 主题/
+// 板块 ETF 代理）, two-column tile grid like the user's reference
+// screenshot （图标+板块名+涨跌幅，红涨绿跌 ▲▼). The server caches the
+// snapshot for a few hours; opening the page only starts a fetch job
+// when the cache is stale, and the previous board stays visible while
+// a refresh runs.
+function SectorBoardsSection() {
+  const queryClient = useQueryClient();
+  const [pendingJob, setPendingJob] = useState<number | null>(null);
+  const [jobError, setJobError] = useState<string | null>(null);
+  const handledJobs = useRef(new Set<number>());
+  const boards = useQuery({
+    queryKey: ["sector-boards"],
+    queryFn: () => api.getSectorBoards({ force: false }),
+    staleTime: 60 * 1000,
+  });
+  useEffect(() => {
+    const data = boards.data;
+    if (!data) return;
+    if (data.status === "pending" && data.jobId) {
+      setPendingJob(data.jobId);
+    } else if (data.status === "failed") {
+      setJobError(data.error ?? "板块数据取数任务启动失败，请稍后再试。");
+    }
+  }, [boards.data]);
+  const job = useQuery({
+    queryKey: ["job", pendingJob ?? 0],
+    queryFn: () => api.getJob({ jobId: pendingJob as number }),
+    enabled: pendingJob !== null,
+    refetchInterval: 3000,
+  });
+  useEffect(() => {
+    const data = job.data;
+    if (!data || data.status === "pending" || handledJobs.current.has(data.jobId)) {
+      return;
+    }
+    handledJobs.current.add(data.jobId);
+    setPendingJob(null);
+    if (data.status === "failed") {
+      // No refetch here: the cache is still stale, so refetching would
+      // immediately start another job and loop on a broken source.
+      setJobError(data.error ?? "板块数据更新失败，请稍后再试。");
+    } else {
+      setJobError(null);
+      queryClient.invalidateQueries({ queryKey: ["sector-boards"] });
+    }
+  }, [job.data, queryClient]);
+  const refresh = useMutation({
+    mutationFn: () => api.getSectorBoards({ force: true }),
+    onSuccess: (data) => {
+      if (data.status === "pending" && data.jobId) {
+        setJobError(null);
+        setPendingJob(data.jobId);
+      } else if (data.status === "failed") {
+        setJobError(data.error ?? "板块数据更新失败，请稍后再试。");
+      } else {
+        queryClient.invalidateQueries({ queryKey: ["sector-boards"] });
+      }
+    },
+    onError: (error) =>
+      setJobError(error instanceof Error ? error.message : String(error)),
+  });
+  const board = boards.data?.board ?? null;
+  const updating = pendingJob !== null || refresh.isPending;
+  return (
+    <section className="pt-8" aria-label="热门板块涨跌">
+      <div className="flex items-baseline justify-between gap-3">
+        <h2 className="text-lg font-semibold">热门板块涨跌</h2>
+        <button
+          type="button"
+          aria-label="刷新板块涨跌数据"
+          disabled={updating}
+          onClick={() => refresh.mutate()}
+          className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-1 text-sm disabled:opacity-60"
+        >
+          {updating ? (
+            <span className="flex items-center gap-2">
+              <Spinner label="板块数据更新中" /> 更新中…
+            </span>
+          ) : (
+            "刷新"
+          )}
+        </button>
+      </div>
+      {boards.isLoading && !board && (
+        <div className="pt-3" role="status" aria-label="正在加载板块涨跌">
+          <p className="flex items-center gap-2 text-sm text-[var(--dim)]">
+            <Spinner label="加载中" /> 正在加载 A股热门板块与美股板块涨跌…
+          </p>
+          <div className="mt-3 grid animate-pulse grid-cols-2 gap-2 motion-reduce:animate-none sm:grid-cols-3">
+            {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
+              <div
+                key={i}
+                className="h-14 rounded-xl border border-[var(--border)] bg-[var(--surface)]"
+              />
+            ))}
+          </div>
+        </div>
+      )}
+      {boards.error && !board && (
+        <div className="pt-3">
+          <p role="alert" className="text-sm text-[var(--up)]">
+            板块涨跌加载失败：{boards.error.message}
+          </p>
+          <button
+            type="button"
+            aria-label="重试加载板块涨跌"
+            onClick={() => boards.refetch()}
+            className="mt-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-1 text-sm"
+          >
+            重试
+          </button>
+        </div>
+      )}
+      {board && (
+        <>
+          {updating && (
+            <p
+              role="status"
+              className="flex items-center gap-2 pt-2 text-sm text-[var(--dim)]"
+            >
+              <Spinner label="板块数据更新中" />
+              正在更新板块数据，下方先显示上次的数据…
+            </p>
+          )}
+          {jobError && (
+            <p role="alert" className="pt-2 text-sm text-[var(--up)]">
+              更新失败：{jobError}下方是上次的数据。
+            </p>
+          )}
+          <SectorGroup
+            title="A股热门板块"
+            dateLabel="上一交易日"
+            group={board.aShare}
+          />
+          <SectorGroup title="美股板块" dateLabel="隔夜" group={board.us} />
+          <p className="pt-3 text-xs leading-relaxed text-[var(--dim)]">
+            更新于 {fmtDateTime(board.fetchedAt)}
+            。美股无同花顺板块接口，用主题/板块 ETF
+            代理（每格标注代码），涨跌为 ETF 隔夜收盘涨跌。
+          </p>
+        </>
+      )}
+      {!board && !boards.isLoading && !boards.error && (
+        <div className="pt-3">
+          {updating ? (
+            <p
+              role="status"
+              className="flex items-center gap-2 text-sm text-[var(--dim)]"
+            >
+              <Spinner label="板块数据取数中" />
+              正在取 A股热门板块上一交易日与美股板块隔夜涨跌，通常不到一分钟…
+            </p>
+          ) : (
+            <>
+              <p className="text-sm leading-relaxed text-[var(--dim)]">
+                {jobError
+                  ? `板块数据获取失败：${jobError}`
+                  : "还没有板块数据，点下方按钮取一次 A股热门板块与美股板块涨跌。"}
+              </p>
+              <button
+                type="button"
+                aria-label="获取板块涨跌数据"
+                onClick={() => refresh.mutate()}
+                className="mt-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-1 text-sm"
+              >
+                获取板块数据
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function SectorGroup(props: {
+  title: string;
+  dateLabel: string;
+  group: SectorGroupData;
+}) {
+  const { group } = props;
+  const valid = group.items.filter(
+    (item): item is typeof item & { changePct: number } =>
+      item.changePct !== null,
+  );
+  const leader =
+    valid.length > 0
+      ? valid.reduce((a, b) => (b.changePct > a.changePct ? b : a))
+      : null;
+  const laggard =
+    valid.length > 0
+      ? valid.reduce((a, b) => (b.changePct < a.changePct ? b : a))
+      : null;
+  return (
+    <div className="pt-5">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <h3 className="text-base font-semibold">{props.title}</h3>
+        <span className="text-sm text-[var(--dim)]">
+          {props.dateLabel}
+          {group.tradeDate ? ` · ${fmtTradeDate(group.tradeDate)}` : ""}
+        </span>
+      </div>
+      {leader && laggard && leader.code !== laggard.code && (
+        <p className="pt-1 text-sm text-[var(--dim)]">
+          领涨 {leader.name}{" "}
+          <span
+            className="num font-medium"
+            style={{ color: changeColor(leader.changePct) }}
+          >
+            {fmtPct(leader.changePct)}
+          </span>
+          {" · "}领跌 {laggard.name}{" "}
+          <span
+            className="num font-medium"
+            style={{ color: changeColor(laggard.changePct) }}
+          >
+            {fmtPct(laggard.changePct)}
+          </span>
+        </p>
+      )}
+      {group.error && (
+        <p
+          role="alert"
+          className="pt-2 text-sm leading-relaxed text-[var(--up)]"
+        >
+          {group.error}
+        </p>
+      )}
+      {valid.length > 0 && (
+        <ul className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
+          {group.items.map((item) => (
+            <li
+              key={item.code}
+              title={`${item.indexName} ${item.code}`}
+              className="rounded-xl border border-[var(--border)] bg-[var(--surface-alt)] px-2.5 py-2.5 sm:px-3"
+            >
+              <span className="flex items-center justify-between gap-2">
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span aria-hidden="true" className="shrink-0">
+                    {item.icon}
+                  </span>
+                  <span className="truncate text-[13px] font-medium sm:text-[15px]">
+                    {item.name}
+                  </span>
+                </span>
+                <span
+                  className="num shrink-0 text-[13px] font-semibold sm:text-[15px]"
+                  style={{ color: changeColor(item.changePct) }}
+                  aria-label={
+                    item.changePct === null
+                      ? `${item.name}暂无数据`
+                      : `${item.name}${item.changePct > 0 ? "涨" : item.changePct < 0 ? "跌" : "平"}${fmtPct(item.changePct)}`
+                  }
+                >
+                  {item.changePct === null
+                    ? "--"
+                    : `${item.changePct > 0 ? "▲" : item.changePct < 0 ? "▼" : "—"} ${fmtPct(item.changePct)}`}
+                </span>
+              </span>
+              <span className="block truncate pt-0.5 text-[11px] text-[var(--dim)]">
+                {item.indexName} · {item.code}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="pt-2 text-xs text-[var(--dim)]">
+        数据由{group.source}提供 · {props.dateLabel}收盘涨跌
+        {group.tradeDate ? `（${fmtTradeDate(group.tradeDate)}）` : ""}
+      </p>
+    </div>
+  );
+}
+
+// "2026-12-14" -> "12月14日" (trade dates are plain calendar dates, no
+// timezone conversion).
+function fmtTradeDate(isoDate: string): string {
+  const parts = isoDate.split("-").map(Number);
+  const month = parts[1];
+  const day = parts[2];
+  if (!month || !day) return isoDate;
+  return `${month}月${day}日`;
 }
 
 function StockList(props: {

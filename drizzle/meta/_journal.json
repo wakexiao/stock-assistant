@@ -43,6 +43,13 @@
       "when": 1797242133614,
       "tag": "0006_stock_valuation_snapshot_for_list_tier_badges",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797305049234,
+      "tag": "0007_sector_boards_cache",
+      "breakpoints": true
     }
   ]
 }
