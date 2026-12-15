@@ -2807,6 +2807,21 @@ function SectorBoardsSection() {
                 ? "今日收盘"
                 : "上一交易日"
         }${statusGroup.tradeDate ? ` · ${fmtTradeDate(statusGroup.tradeDate)}` : ""}`;
+  // Phone-width short form so title + badge + 大A/美股 capsule + 刷新
+  // fit on one non-wrapping row; the full text stays in the aria-label
+  // and returns at sm widths.
+  const statusShortText =
+    statusKind === null || !statusGroup
+      ? null
+      : `${
+          statusKind === "intraday"
+            ? "盘中"
+            : statusKind === "lunch"
+              ? "午休"
+              : statusKind === "closed-today"
+                ? "今日收盘"
+                : "上交易日"
+        }${statusGroup.tradeDate ? `·${fmtTradeDateShort(statusGroup.tradeDate)}` : ""}`;
   const statusStyle =
     statusKind === "intraday"
       ? {
@@ -2833,27 +2848,30 @@ function SectorBoardsSection() {
             };
   return (
     <section className="pt-8" aria-label="热门板块涨跌">
-      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <h2 className="shrink-0 text-lg font-semibold">热门板块涨跌</h2>
-          {statusText && (
-            <span
-              role="status"
-              aria-label={`当前板块数据状态：${statusText}`}
-              className="flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[13px] font-semibold"
-              style={statusStyle}
-            >
-              {statusKind === "intraday" && (
-                <span aria-hidden="true" className="relative flex h-2 w-2">
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-current opacity-60 motion-reduce:animate-none" />
-                  <span className="relative inline-flex h-2 w-2 rounded-full bg-current" />
-                </span>
-              )}
-              {statusText}
-            </span>
-          )}
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
+      {/* One non-wrapping row: title + status badge + 大A/美股 capsule +
+          刷新， with smaller type on phones so all four fit. */}
+      <div className="flex flex-nowrap items-center gap-1.5 sm:gap-2">
+        <h2 className="shrink-0 whitespace-nowrap text-[15px] font-semibold sm:text-lg">
+          热门板块涨跌
+        </h2>
+        {statusText && (
+          <span
+            role="status"
+            aria-label={`当前板块数据状态：${statusText}`}
+            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-4 sm:gap-1.5 sm:px-2.5 sm:py-1 sm:text-[13px] sm:leading-5"
+            style={statusStyle}
+          >
+            {statusKind === "intraday" && (
+              <span aria-hidden="true" className="relative flex h-1.5 w-1.5 sm:h-2 sm:w-2">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-current opacity-60 motion-reduce:animate-none" />
+                <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-current sm:h-2 sm:w-2" />
+              </span>
+            )}
+            <span className="sm:hidden">{statusShortText}</span>
+            <span className="hidden sm:inline">{statusText}</span>
+          </span>
+        )}
+        <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:gap-2">
           <div
             role="group"
             aria-label="切换板块市场"
@@ -2873,7 +2891,7 @@ function SectorBoardsSection() {
                   aria-label={`查看${option.key === "a" ? "A股" : "美股"}热门板块`}
                   aria-pressed={active}
                   onClick={() => pickMarket(option.key)}
-                  className="min-h-8 rounded-full px-3.5 text-sm font-semibold transition-colors"
+                  className="min-h-7 whitespace-nowrap rounded-full px-2 text-xs font-semibold transition-colors sm:min-h-8 sm:px-3.5 sm:text-sm"
                   style={
                     active
                       ? {
@@ -2893,11 +2911,14 @@ function SectorBoardsSection() {
             aria-label="刷新板块涨跌数据"
             disabled={updating}
             onClick={() => refresh.mutate()}
-            className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-sm disabled:opacity-60"
+            className="min-h-7 whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-xs disabled:opacity-60 sm:min-h-8 sm:px-3 sm:py-1 sm:text-sm"
           >
             {updating ? (
-              <span className="flex items-center gap-1.5">
-                <Spinner label="板块数据更新中" /> 更新中
+              <span className="flex items-center gap-1">
+                <Spinner label="板块数据更新中" />
+                {/* Phone row stays one line: spinner only, the 更新中
+                    notice also shows under the header. */}
+                <span className="hidden sm:inline">更新中</span>
               </span>
             ) : (
               "刷新"
@@ -3122,6 +3143,16 @@ function fmtTradeDate(isoDate: string): string {
   const day = parts[2];
   if (!month || !day) return isoDate;
   return `${month}月${day}日`;
+}
+
+// Compact m/d form for the phone-width status badge in the one-row
+// sector-board header.
+function fmtTradeDateShort(isoDate: string): string {
+  const parts = isoDate.split("-").map(Number);
+  const month = parts[1];
+  const day = parts[2];
+  if (!month || !day) return isoDate;
+  return `${month}/${day}`;
 }
 
 function StockList(props: {
