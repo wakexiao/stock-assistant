@@ -247,17 +247,34 @@ function TapButton(props: {
 // ---- swipe-to-delete rows (holdings / watchlist members) ----
 // iOS-style: swipe a row left to reveal a red 删除 button; tapping it
 // widens the button to 确认移出 for a second confirmation before anything
-// is removed. Direction lock keeps vertical scrolling safe: the row only
-// starts moving once the drag is clearly horizontal (|dx| past the lock
-// distance and well beyond |dy|); a vertical-dominant drag is handed to
-// the page scroller (touch-action: pan-y) and never moves the row. The
+// is removed. Sensitivity tuning (user: 左滑有的时候不灵敏): the old lock
+// (|dx| > 12px and > 1.5×|dy|, with an early vertical lock that killed
+// the whole gesture) rejected natural diagonal thumb swipes. Now the row
+// locks horizontal at 8px of travel as long as horizontal roughly
+// dominates (|dx| >= 0.9×|dy|), and there is no permanent vertical lock:
+// a drag that starts diagonal can still turn into a swipe, while a
+// clearly vertical drag simply never locks and belongs to the page
+// scroller (touch-action: pan-y; the browser cancels the pointer when
+// it takes over scrolling). Once locked the row follows the finger 1:1
+// (light rubber-band only past the button width). Release is forgiving:
+// past one-third of the button width, or a quick flick (recent velocity,
+// so a pause before release does not dilute it), snaps open. A pointer
+// cancel after a real horizontal drag (browser scroll takeover) is
+// judged by position the same way instead of always snapping shut. The
 // parent owns which row is open, so only one row is open at a time;
 // tapping anywhere outside the open row, tapping the open row itself, or
-// scrolling the page closes it. The delete button stays keyboard-focusable
-// (focusing it reveals the row), so removal does not require a swipe.
+// scrolling the page closes it (with a short grace after a swipe-open so
+// leftover scroll momentum does not instantly re-close it). The delete
+// button stays keyboard-focusable (focusing it reveals the row), so
+// removal does not require a swipe.
 const SWIPE_ACTION_WIDTH = 76;
 const SWIPE_CONFIRM_WIDTH = 104;
-const SWIPE_LOCK_PX = 12;
+const SWIPE_LOCK_PX = 8;
+const SWIPE_LOCK_RATIO = 0.9;
+const SWIPE_OPEN_FRACTION = 1 / 3;
+const SWIPE_FLICK_PX = 16;
+const SWIPE_FLICK_VELOCITY = 0.25; // px/ms, over the last ~120ms
+const SWIPE_SCROLL_CLOSE_GRACE_MS = 500;
 
 function SwipeDeleteRow(props: {
   open: boolean;
@@ -276,10 +293,13 @@ function SwipeDeleteRow(props: {
     startX: number;
     startY: number;
     startAt: number;
+    lastX: number;
     baseOffset: number;
-    lock: "none" | "horizontal" | "vertical";
+    lock: "none" | "horizontal";
+    samples: { x: number; t: number }[];
   } | null>(null);
   const suppressClickUntilRef = useRef(0);
+  const swipeOpenedAtRef = useRef(0);
   const actionWidth = confirming ? SWIPE_CONFIRM_WIDTH : SWIPE_ACTION_WIDTH;
   const offset =
     dragOffset ?? (props.open && !props.disabled ? -actionWidth : 0);
@@ -307,6 +327,10 @@ function SwipeDeleteRow(props: {
       }
     };
     const onScroll = () => {
+      // Leftover momentum from the scroll the swipe interrupted must not
+      // instantly re-close a row the user just swiped open.
+      if (Date.now() - swipeOpenedAtRef.current < SWIPE_SCROLL_CLOSE_GRACE_MS)
+        return;
       setConfirming(false);
       props.onOpenChange(false);
     };
@@ -321,10 +345,12 @@ function SwipeDeleteRow(props: {
     };
   }, [props.open, props.disabled, props.onOpenChange]);
 
+  // 1:1 finger follow across the button width; only the overshoot past
+  // either end rubber-bands lightly.
   const clampOffset = (raw: number) => {
     if (raw > 0) return Math.min(raw * 0.2, 12);
     if (raw < -actionWidth) {
-      return Math.max(-actionWidth + (raw + actionWidth) * 0.25, -actionWidth - 24);
+      return Math.max(-actionWidth + (raw + actionWidth) * 0.3, -actionWidth - 28);
     }
     return raw;
   };
@@ -337,17 +363,35 @@ function SwipeDeleteRow(props: {
     // The click that follows a swipe must not open the stock detail.
     suppressClickUntilRef.current = Date.now() + 400;
     setDragOffset(null);
-    if (cancelled) {
-      if (!props.open) setConfirming(false);
-      return;
+    // A cancel event's coordinates are unreliable (often 0); judge it by
+    // the last tracked position, by position only — if the finger had
+    // already dragged the row well left before the browser took over,
+    // that was a swipe, not a scroll.
+    const endX = cancelled ? drag.lastX : event.clientX;
+    const dx = endX - drag.startX;
+    const now = Date.now();
+    // Recent velocity (last ~120ms), so holding still before release
+    // does not dilute a flick, and a slow drag is judged by position.
+    let velocity = 0;
+    if (!cancelled) {
+      const oldest = drag.samples.find((s) => now - s.t <= 120);
+      if (oldest && now - oldest.t >= 20) {
+        velocity = (endX - oldest.x) / (now - oldest.t);
+      } else {
+        velocity = dx / Math.max(now - drag.startAt, 1);
+      }
     }
-    const dx = event.clientX - drag.startX;
-    const duration = Math.max(Date.now() - drag.startAt, 1);
-    const velocity = dx / duration;
-    const current = clampOffset(drag.baseOffset + dx);
-    const flickLeft = dx < -24 && velocity < -0.35;
-    const flickRight = dx > 24 && velocity > 0.35;
-    if (!flickRight && (current <= -SWIPE_ACTION_WIDTH / 2 || flickLeft)) {
+    const rawOffset = drag.baseOffset + dx;
+    const flickLeft = dx <= -SWIPE_FLICK_PX && velocity <= -SWIPE_FLICK_VELOCITY;
+    const flickRight = dx >= SWIPE_FLICK_PX && velocity >= SWIPE_FLICK_VELOCITY;
+    // Hysteresis around the one-third mark: from closed, dragging past
+    // one-third of the button opens; from open, dragging back past
+    // one-third (i.e. above two-thirds revealed) closes.
+    const openThreshold = props.open
+      ? -actionWidth * (1 - SWIPE_OPEN_FRACTION)
+      : -actionWidth * SWIPE_OPEN_FRACTION;
+    if (!flickRight && (rawOffset <= openThreshold || flickLeft)) {
+      swipeOpenedAtRef.current = now;
       props.onOpenChange(true);
     } else {
       close();
@@ -371,15 +415,15 @@ function SwipeDeleteRow(props: {
           close();
           props.onDelete();
         }}
-        className="absolute inset-y-0 right-0 flex touch-manipulation items-center justify-center text-[15px] font-medium text-white transition-[width] duration-200 ease-out motion-reduce:transition-none"
+        className="absolute inset-y-0 right-0 flex touch-manipulation items-center justify-center text-[15px] font-medium text-white transition-[width] duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
         style={{ width: actionWidth, backgroundColor: "#ff3b30" }}
       >
         {confirming ? "确认移出" : "删除"}
       </button>
       <div
-        className={`relative z-10 flex touch-pan-y select-none items-center gap-1 bg-[var(--surface)] pr-2 ${
+        className={`relative z-10 flex touch-pan-y select-none items-center gap-1 bg-[var(--surface)] pr-2 will-change-transform ${
           dragOffset === null
-            ? "transition-transform duration-200 ease-out motion-reduce:transition-none"
+            ? "transition-transform duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
             : "transition-none"
         }`}
         style={{
@@ -387,15 +431,22 @@ function SwipeDeleteRow(props: {
           WebkitTouchCallout: "none",
         }}
         onPointerDown={(event: PointerEvent<HTMLDivElement>) => {
-          if (props.disabled || dragRef.current) return;
+          if (props.disabled) return;
           if (event.pointerType === "mouse" && event.button !== 0) return;
+          // A new primary pointer means any previous drag is over, even
+          // if its pointerup was missed (release outside the row) — a
+          // stuck dragRef would make every later swipe dead. Secondary
+          // fingers never hijack an in-progress drag.
+          if (dragRef.current && !event.isPrimary) return;
           dragRef.current = {
             pointerId: event.pointerId,
             startX: event.clientX,
             startY: event.clientY,
             startAt: Date.now(),
+            lastX: event.clientX,
             baseOffset: props.open ? -actionWidth : 0,
             lock: "none",
+            samples: [{ x: event.clientX, t: Date.now() }],
           };
         }}
         onPointerMove={(event: PointerEvent<HTMLDivElement>) => {
@@ -403,15 +454,16 @@ function SwipeDeleteRow(props: {
           if (!drag || drag.pointerId !== event.pointerId) return;
           const dx = event.clientX - drag.startX;
           const dy = event.clientY - drag.startY;
+          drag.lastX = event.clientX;
+          const now = Date.now();
+          drag.samples.push({ x: event.clientX, t: now });
+          while (drag.samples.length > 2 && now - (drag.samples[0]?.t ?? now) > 160) {
+            drag.samples.shift();
+          }
           if (drag.lock === "none") {
-            if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
-              // Vertical-dominant: this is a scroll, never a swipe.
-              drag.lock = "vertical";
-              return;
-            }
             if (
-              Math.abs(dx) > SWIPE_LOCK_PX &&
-              Math.abs(dx) > Math.abs(dy) * 1.5
+              Math.abs(dx) >= SWIPE_LOCK_PX &&
+              Math.abs(dx) >= Math.abs(dy) * SWIPE_LOCK_RATIO
             ) {
               drag.lock = "horizontal";
               try {
@@ -420,12 +472,14 @@ function SwipeDeleteRow(props: {
                 // Capture is best-effort; moves on the row still track.
               }
             } else {
+              // Not horizontal (yet): no permanent vertical lock, so a
+              // diagonal start can still turn into a swipe. A clearly
+              // vertical drag never locks; the scroller owns it via
+              // touch-action: pan-y and cancels this pointer.
               return;
             }
           }
-          if (drag.lock === "horizontal") {
-            setDragOffset(clampOffset(drag.baseOffset + dx));
-          }
+          setDragOffset(clampOffset(drag.baseOffset + dx));
         }}
         onPointerUp={(event: PointerEvent<HTMLDivElement>) =>
           endDrag(event, false)
