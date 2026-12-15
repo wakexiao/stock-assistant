@@ -36,6 +36,9 @@
   --down: #079455;
   --flat: #68738a;
   --gold: #b54708;
+  /* Segmented 大A/美股 toggle: gold fill like the reference design. */
+  --segment-active: #a67c3d;
+  --segment-active-text: #ffffff;
   /* Valuation tiers: 低估 green → 合理 blue → 偏高 amber → 高估 red. */
   --tier-low: #067647;
   --tier-low-bg: #dcfae6;
@@ -71,6 +74,8 @@
     --down: #00c853;
     --flat: #8b96a8;
     --gold: #d4a94e;
+    --segment-active: #d4a94e;
+    --segment-active-text: #1a1405;
     --tier-low: #32d583;
     --tier-low-bg: #053321;
     --tier-fair: #84adff;

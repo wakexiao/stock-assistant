@@ -2323,14 +2323,38 @@ function BriefingBody({ body }: { body: string }) {
 }
 
 // 热门板块涨跌， below the pre-market briefing: A股热门板块上一交易日
-// 涨跌 （同花顺概念/行业指数） + 美股板块隔夜涨跌 (Yahoo Finance 主题/
-// 板块 ETF 代理）, two-column tile grid like the user's reference
-// screenshot （图标+板块名+涨跌幅，红涨绿跌 ▲▼). The server caches the
-// snapshot for a few hours; opening the page only starts a fetch job
-// when the cache is stale, and the previous board stays visible while
-// a refresh runs.
+// 涨跌 （同花顺概念/行业指数） / 美股板块隔夜涨跌 (Yahoo Finance 主题/
+// 板块 ETF 代理）, switched with the 大A / 美股 capsule at the top right
+// like the user's 市场魔方助手 reference (title left, switch right,
+// selected side gold-filled); one group shows at a time in the
+// two-column tile grid （图标+板块名+涨跌幅，红涨绿跌 ▲▼), switching is
+// in place (no refetch, no scroll jump) and the last choice is
+// remembered on this device. The server caches the snapshot for a few
+// hours; opening the page only starts a fetch job when the cache is
+// stale, and the previous board stays visible while a refresh runs.
+type SectorMarket = "a" | "us";
+const SECTOR_MARKET_KEY = "ge-gu-sector-market";
+
+function loadSectorMarket(): SectorMarket {
+  try {
+    return localStorage.getItem(SECTOR_MARKET_KEY) === "us" ? "us" : "a";
+  } catch {
+    return "a";
+  }
+}
+
 function SectorBoardsSection() {
   const queryClient = useQueryClient();
+  const [market, setMarket] = useState<SectorMarket>(loadSectorMarket);
+  const pickMarket = (next: SectorMarket) => {
+    setMarket(next);
+    try {
+      localStorage.setItem(SECTOR_MARKET_KEY, next);
+    } catch {
+      // Storage unavailable (private mode): the switch still works
+      // for this visit, it just is not remembered.
+    }
+  };
   const [pendingJob, setPendingJob] = useState<number | null>(null);
   const [jobError, setJobError] = useState<string | null>(null);
   const handledJobs = useRef(new Set<number>());
@@ -2389,23 +2413,59 @@ function SectorBoardsSection() {
   const updating = pendingJob !== null || refresh.isPending;
   return (
     <section className="pt-8" aria-label="热门板块涨跌">
-      <div className="flex items-baseline justify-between gap-3">
-        <h2 className="text-lg font-semibold">热门板块涨跌</h2>
-        <button
-          type="button"
-          aria-label="刷新板块涨跌数据"
-          disabled={updating}
-          onClick={() => refresh.mutate()}
-          className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-1 text-sm disabled:opacity-60"
-        >
-          {updating ? (
-            <span className="flex items-center gap-2">
-              <Spinner label="板块数据更新中" /> 更新中…
-            </span>
-          ) : (
-            "刷新"
-          )}
-        </button>
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="shrink-0 text-lg font-semibold">热门板块涨跌</h2>
+        <div className="flex shrink-0 items-center gap-2">
+          <div
+            role="group"
+            aria-label="切换板块市场"
+            className="flex rounded-full border border-[var(--border)] bg-[var(--surface-alt)] p-0.5"
+          >
+            {(
+              [
+                { key: "a", label: "大A" },
+                { key: "us", label: "美股" },
+              ] as const
+            ).map((option) => {
+              const active = market === option.key;
+              return (
+                <button
+                  key={option.key}
+                  type="button"
+                  aria-label={`查看${option.key === "a" ? "A股" : "美股"}热门板块`}
+                  aria-pressed={active}
+                  onClick={() => pickMarket(option.key)}
+                  className="min-h-8 rounded-full px-3.5 text-sm font-semibold transition-colors"
+                  style={
+                    active
+                      ? {
+                          backgroundColor: "var(--segment-active)",
+                          color: "var(--segment-active-text)",
+                        }
+                      : { color: "var(--dim)" }
+                  }
+                >
+                  {option.label}
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            aria-label="刷新板块涨跌数据"
+            disabled={updating}
+            onClick={() => refresh.mutate()}
+            className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-sm disabled:opacity-60"
+          >
+            {updating ? (
+              <span className="flex items-center gap-1.5">
+                <Spinner label="板块数据更新中" /> 更新中
+              </span>
+            ) : (
+              "刷新"
+            )}
+          </button>
+        </div>
       </div>
       {boards.isLoading && !board && (
         <div className="pt-3" role="status" aria-label="正在加载板块涨跌">
@@ -2453,16 +2513,19 @@ function SectorBoardsSection() {
               更新失败：{jobError}下方是上次的数据。
             </p>
           )}
-          <SectorGroup
-            title="A股热门板块"
-            dateLabel="上一交易日"
-            group={board.aShare}
-          />
-          <SectorGroup title="美股板块" dateLabel="隔夜" group={board.us} />
+          {market === "a" ? (
+            <SectorGroup
+              title="A股热门板块"
+              dateLabel="上一交易日"
+              group={board.aShare}
+            />
+          ) : (
+            <SectorGroup title="美股板块" dateLabel="隔夜" group={board.us} />
+          )}
           <p className="pt-3 text-xs leading-relaxed text-[var(--dim)]">
-            更新于 {fmtDateTime(board.fetchedAt)}
-            。美股无同花顺板块接口，用主题/板块 ETF
-            代理（每格标注代码），涨跌为 ETF 隔夜收盘涨跌。
+            更新于 {fmtDateTime(board.fetchedAt)}。
+            {market === "us" &&
+              "美股无同花顺板块接口，用主题/板块 ETF 代理（每格标注代码），涨跌为 ETF 隔夜收盘涨跌。"}
           </p>
         </>
       )}

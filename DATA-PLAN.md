@@ -104,3 +104,7 @@
 
 ## Update 2026-12-15: overview order — 近一年走势 below 估值
 - User request: 把近一年走势放在估值下面. Detail 概览 tab order is now 行情快照 → 一句话结论 → 估值（档位/合理区间/PE·PB）→ 近一年走势（日K前复权）→ 稳健推荐与依据. No data or logic change.
+
+## Update 2026-12-15: 大A / 美股 capsule switch on the sector board
+- User request (with 市场魔方助手 reference screenshot): A股热门板块 and 美股板块 switchable via the top-right capsule design instead of stacking both groups.
+- Sector board header: title left, right side holds a 大A / 美股 segmented capsule (selected side gold-filled, `--segment-active` tokens, dark-mode variant) plus the existing 刷新 button. One group at a time in the same two-column grid; switching is local state only (no refetch, no scroll jump), date/source/领涨领跌/footer ETF note follow the selected group, and the choice persists in localStorage (`ge-gu-sector-market`, default 大A). No data or server change.
