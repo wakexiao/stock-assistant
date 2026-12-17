@@ -1,4 +1,7 @@
-// 炒股小助手 actions. All market data comes from the 同花顺金融数据 API. The
+// 炒股小助手 actions. Market data comes from the 同花顺金融数据 API, except
+// list/header prices, which poll Sina's public quote endpoint for
+// near-real-time updates (see getRealtimeQuotes; 同花顺 cache is the
+// fallback). The
 // credential lives in Muse secure storage behind a helper only the user's
 // agent can run, so fetches go through ctx.agent.spawnTask: the agent runs a
 // generated script that calls the helper and saves the real payload back
@@ -1280,6 +1283,100 @@ function profitGrowthFromDetail(
   return growth;
 }
 
+// ---- 新浪实时行情 (2026-12-17, user request) ----
+// List prices （持仓/自选/最近查询） and the detail header price come from
+// Sina's public quote endpoint, polled every 4s during trading hours by
+// the client; analysis, valuation, technicals and detail stay on 同花顺.
+// One batched request for all listed stocks. The endpoint needs a
+// finance.sina.com.cn Referer and returns GBK text, one line per stock:
+// var hq_str_sz000568="名称,今开,昨收,现价,最高,最低,...,日期,时间,..."
+// (prev close = field 2, last price = field 3, date/time = fields
+// 30/31). It is an unofficial interface: any failure returns an empty
+// quote list with an error note and the client silently falls back to
+// the cached 同花顺 prices — never an error page. Quotes are not
+// persisted, so the 同花顺 cache stays the fallback of record.
+const realtimeQuote = z.object({
+  thscode: z.string(),
+  price: z.number(),
+  prevClose: z.number(),
+  changePct: z.number(),
+  date: z.string(),
+  time: z.string(),
+});
+type RealtimeQuote = z.infer<typeof realtimeQuote>;
+
+function sinaSymbol(thscode: string): string | null {
+  const match = /^(\d{6})\.(SH|SZ|BJ)$/.exec(thscode);
+  if (!match) return null;
+  const [, ticker, exchange] = match;
+  return `${exchange?.toLowerCase()}${ticker}`;
+}
+
+async function fetchSinaQuotes(
+  thscodes: string[],
+): Promise<{ quotes: RealtimeQuote[]; error: string | null }> {
+  const bySymbol = new Map<string, string>();
+  for (const thscode of thscodes) {
+    const symbol = sinaSymbol(thscode);
+    if (symbol) bySymbol.set(symbol, thscode);
+  }
+  if (bySymbol.size === 0) return { quotes: [], error: "没有可查询的代码" };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const response = await fetch(
+      `https://hq.sinajs.cn/list=${[...bySymbol.keys()].join(",")}`,
+      {
+        headers: { Referer: "https://finance.sina.com.cn" },
+        signal: controller.signal,
+      },
+    );
+    if (!response.ok) {
+      return { quotes: [], error: `新浪行情接口返回 ${response.status}` };
+    }
+    const bytes = await response.arrayBuffer();
+    let text: string;
+    try {
+      text = new TextDecoder("gbk").decode(bytes);
+    } catch {
+      // Numeric fields are ASCII; names are unused, so a lossy decode
+      // still parses prices correctly.
+      text = new TextDecoder("utf-8").decode(bytes);
+    }
+    const quotes: RealtimeQuote[] = [];
+    for (const match of text.matchAll(/hq_str_(\w+)="([^"]*)"/g)) {
+      const thscode = bySymbol.get(match[1] ?? "");
+      if (!thscode) continue;
+      const fields = (match[2] ?? "").split(",");
+      const prevClose = Number.parseFloat(fields[2] ?? "");
+      const price = Number.parseFloat(fields[3] ?? "");
+      // Price 0 = not yet traded today （停牌/未开盘）: skip so the
+      // client keeps the 同花顺 cached price instead of showing 0.
+      if (!Number.isFinite(price) || price <= 0) continue;
+      if (!Number.isFinite(prevClose) || prevClose <= 0) continue;
+      quotes.push({
+        thscode,
+        price,
+        prevClose,
+        changePct: ((price - prevClose) / prevClose) * 100,
+        date: fields[30] ?? "",
+        time: fields[31] ?? "",
+      });
+    }
+    return {
+      quotes,
+      error: quotes.length === 0 ? "新浪行情接口未返回数据" : null,
+    };
+  } catch (error) {
+    return {
+      quotes: [],
+      error: `新浪行情接口请求失败：${error instanceof Error ? error.message : String(error)}`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export const Actions = {
   getHome: defineAction({
     description:
@@ -1792,6 +1889,25 @@ export const Actions = {
         "saveFavoritePrices",
         "刷新持仓与自选行情",
       );
+    },
+  }),
+
+  getRealtimeQuotes: defineAction({
+    description:
+      "Fetches near-real-time prices for the given stocks from Sina's public quote endpoint in one batched request (price, change percent vs previous close, quote date/time). Used for the holdings/watchlist/recent list prices and the detail header, polled every few seconds during trading hours. On any failure returns an empty list with an error note so the client falls back to cached 同花顺 prices; analysis and valuation stay on 同花顺.",
+    request: z.object({
+      thscodes: z.array(z.string().regex(/^\d{6}\.(SH|SZ|BJ)$/)).max(80),
+    }),
+    response: z.object({
+      quotes: z.array(realtimeQuote),
+      fetchedAt: z.string(),
+      error: z.string().nullable(),
+    }),
+    async handler(_ctx, args) {
+      const { quotes, error } = await fetchSinaQuotes([
+        ...new Set(args.thscodes),
+      ]);
+      return { quotes, fetchedAt: new Date().toISOString(), error };
     },
   }),
 

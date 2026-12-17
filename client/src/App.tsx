@@ -19,6 +19,98 @@ type SectorGroupData = SectorBoard["aShare"];
 type WatchlistGroup = Home["groups"][number];
 type TabKey = "holdings" | "recent" | number;
 
+// 新浪实时行情 overlay for list prices and the detail header price
+// (2026-12-17). Quotes are fetched in one batch for every listed stock
+// and polled every 4s during trading hours; when Sina is unreachable
+// the map is empty and rows fall back to the cached 同花顺 price.
+// Analysis/valuation/technicals/detail content stay on 同花顺.
+type RealtimeQuote =
+  ApiResponse<typeof api, "getRealtimeQuotes">["quotes"][number];
+
+interface RealtimeState {
+  quotes: Map<string, RealtimeQuote>;
+  // Direction of the latest price move per stock, for the brief
+  // red/green flash; cleared shortly after each poll.
+  flash: Map<string, "up" | "down">;
+  // "新浪实时 · 15:35:45" when quotes are live, null when falling back
+  // to 同花顺 (callers then label the 同花顺 update time instead).
+  sourceLabel: string | null;
+}
+
+const NO_REALTIME: RealtimeState = {
+  quotes: new Map(),
+  flash: new Map(),
+  sourceLabel: null,
+};
+
+// A-share trading hours, Asia/Shanghai: Mon-Fri 9:30-11:30, 13:00-15:00.
+// Holidays are not known client-side; on a holiday the quotes simply
+// stop moving (and still show the last close), which is harmless.
+function isTradingTime(now: Date): boolean {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Shanghai",
+    weekday: "short",
+    hour: "numeric",
+    minute: "numeric",
+    hourCycle: "h23",
+  }).formatToParts(now);
+  const get = (type: string) =>
+    parts.find((p) => p.type === type)?.value ?? "";
+  const weekday = get("weekday");
+  if (weekday === "Sat" || weekday === "Sun") return false;
+  const minutes = Number(get("hour")) * 60 + Number(get("minute"));
+  return (
+    (minutes >= 9 * 60 + 30 && minutes < 11 * 60 + 30) ||
+    (minutes >= 13 * 60 && minutes < 15 * 60)
+  );
+}
+
+function todayShanghai(now: Date): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
+}
+
+// Price + change% cell shared by holdings / watchlist / recent rows.
+// Prefers the Sina quote, falls back to the cached 同花顺 price, and
+// flashes red/green briefly when the polled price moves.
+function LivePrice(props: {
+  stock: HomeStock;
+  realtime: RealtimeState;
+  pctClassName?: string;
+}) {
+  const quote = props.realtime.quotes.get(props.stock.thscode);
+  const price = quote?.price ?? props.stock.favLastPrice;
+  const changePct = quote?.changePct ?? props.stock.favChangePct;
+  const flash = props.realtime.flash.get(props.stock.thscode);
+  return (
+    <span className="shrink-0 text-right">
+      <span
+        className="num -mx-1 block rounded px-1 text-base font-semibold transition-colors duration-700 motion-reduce:transition-none"
+        style={{
+          backgroundColor:
+            flash === "up"
+              ? "var(--tier-over-bg)"
+              : flash === "down"
+                ? "var(--tier-low-bg)"
+                : "transparent",
+        }}
+      >
+        {fmtPrice(price)}
+      </span>
+      <span
+        className={props.pctClassName ?? "num block text-xs opacity-70"}
+        style={{ color: changeColor(changePct) }}
+      >
+        {fmtPct(changePct)}
+      </span>
+    </span>
+  );
+}
+
 interface StockRef {
   thscode: string;
   ticker: string;
@@ -644,6 +736,74 @@ export function App() {
     // not on every window focus.
     staleTime: 60 * 1000,
   });
+
+  // 新浪实时行情： one batched quote request for every stock on screen
+  // (holdings + watchlist groups + recent + the open detail), polled
+  // every 4s while the A-share market is open. Outside trading hours a
+  // single fetch on open shows the latest close; no polling. Only the
+  // price numbers update — home data, scroll and swipe state are
+  // untouched. Any failure leaves quotes empty and rows show the
+  // cached 同花顺 price instead.
+  const realtimeCodes = useMemo(() => {
+    const codes = new Set<string>();
+    for (const s of home.data?.holdings ?? []) codes.add(s.thscode);
+    for (const g of home.data?.groups ?? [])
+      for (const s of g.stocks) codes.add(s.thscode);
+    for (const s of home.data?.recent ?? []) codes.add(s.thscode);
+    if (selected) codes.add(selected.thscode);
+    return [...codes];
+  }, [home.data, selected]);
+  const [trading, setTrading] = useState(() => isTradingTime(new Date()));
+  useEffect(() => {
+    const timer = window.setInterval(
+      () => setTrading(isTradingTime(new Date())),
+      20 * 1000,
+    );
+    return () => window.clearInterval(timer);
+  }, []);
+  const realtimeQuery = useQuery({
+    queryKey: ["realtime", realtimeCodes.join(",")],
+    queryFn: () => api.getRealtimeQuotes({ thscodes: realtimeCodes }),
+    enabled: realtimeCodes.length > 0,
+    refetchInterval: trading ? 4000 : false,
+    retry: false,
+    staleTime: 0,
+  });
+  // Flash direction per stock, from comparing each poll with the last.
+  const [flash, setFlash] = useState<Map<string, "up" | "down">>(new Map());
+  const prevPricesRef = useRef(new Map<string, number>());
+  useEffect(() => {
+    const quotes = realtimeQuery.data?.quotes;
+    if (!quotes) return;
+    const nextFlash = new Map<string, "up" | "down">();
+    for (const quote of quotes) {
+      const prev = prevPricesRef.current.get(quote.thscode);
+      if (prev !== undefined && quote.price !== prev) {
+        nextFlash.set(quote.thscode, quote.price > prev ? "up" : "down");
+      }
+      prevPricesRef.current.set(quote.thscode, quote.price);
+    }
+    if (nextFlash.size === 0) return;
+    setFlash(nextFlash);
+    const timer = window.setTimeout(() => setFlash(new Map()), 900);
+    return () => window.clearTimeout(timer);
+  }, [realtimeQuery.data]);
+  const realtime: RealtimeState = useMemo(() => {
+    const quotes = realtimeQuery.data?.quotes ?? [];
+    if (quotes.length === 0) return NO_REALTIME;
+    const latest = quotes.reduce((a, b) =>
+      `${b.date} ${b.time}` > `${a.date} ${a.time}` ? b : a,
+    );
+    const sourceLabel =
+      latest.date === todayShanghai(new Date())
+        ? `新浪实时 · ${latest.time}`
+        : `新浪行情 · ${latest.date.slice(5).replace("-", "月")}日 ${latest.time}`;
+    return {
+      quotes: new Map(quotes.map((q) => [q.thscode, q])),
+      flash,
+      sourceLabel,
+    };
+  }, [realtimeQuery.data, flash]);
 
   // Persist the current position so a refresh/remount lands back here,
   // not on the holdings tab. Temporary optimistic group ids (negative)
@@ -1869,6 +2029,7 @@ export function App() {
               startAnalysis.mutate({ ref: selected, force: true })
             }
             onRefresh={() => startDetail.mutate({ ref: selected, force: true })}
+            realtime={realtime}
           />
         ) : effectiveTab === "holdings" ? (
           <>
@@ -1879,8 +2040,12 @@ export function App() {
             </section>
             <HoldingsSection
               holdings={home.data?.holdings ?? []}
+              realtime={realtime}
               refreshing={refreshPrices.isPending || pendingPriceJob !== null}
-              onRefresh={() => refreshPrices.mutate(true)}
+              onRefresh={() => {
+                refreshPrices.mutate(true);
+                void realtimeQuery.refetch();
+              }}
               onOpen={openStock}
               onRemove={(stock) => toggleHolding.mutate(toRef(stock))}
             />
@@ -1899,7 +2064,8 @@ export function App() {
             title="最近查询"
             emptyText="查过的股票会出现在这里，点一下直接打开。"
             stocks={home.data?.recent ?? []}
-            showPrice={false}
+            showPrice
+            realtime={realtime}
             onOpen={openStock}
             onPickGroup={(stock) => setPickerFor(toRef(stock))}
             extra={
@@ -1920,8 +2086,12 @@ export function App() {
           <GroupPanel
             key={activeGroup.id}
             group={activeGroup}
+            realtime={realtime}
             refreshing={refreshPrices.isPending || pendingPriceJob !== null}
-            onRefresh={() => refreshPrices.mutate(true)}
+            onRefresh={() => {
+              refreshPrices.mutate(true);
+              void realtimeQuery.refetch();
+            }}
             onOpen={openStock}
             onRemoveMember={(stock) =>
               toggleGroupMember.mutate({
@@ -1983,7 +2153,7 @@ export function App() {
         )}
 
         <footer className="pt-10 text-xs leading-relaxed text-[var(--dim)]">
-          A股数据由同花顺金融数据 API 提供，美股板块为 Yahoo Finance
+          列表与详情头部价格为新浪实时行情（盘中每 4 秒刷新，接口异常时回退同花顺缓存），分析、估值与财务数据由同花顺金融数据 API 提供，美股板块为 Yahoo Finance
           主题/板块 ETF 代理行情，行情可能有延迟。页面内容仅供参考，不构成投资建议。
         </footer>
       </main>
@@ -2156,6 +2326,7 @@ function GroupPicker(props: {
 
 function GroupPanel(props: {
   group: WatchlistGroup;
+  realtime: RealtimeState;
   refreshing: boolean;
   onRefresh: () => void;
   onOpen: (ref: StockRef) => void;
@@ -2368,17 +2539,7 @@ function GroupPanel(props: {
                       {stock.assetType === "fund-etf" ? " · ETF" : ""}
                     </span>
                   </span>
-                  <span className="shrink-0 text-right">
-                    <span className="num block text-base font-semibold">
-                      {fmtPrice(stock.favLastPrice)}
-                    </span>
-                    <span
-                      className="num block text-xs opacity-70"
-                      style={{ color: changeColor(stock.favChangePct) }}
-                    >
-                      {fmtPct(stock.favChangePct)}
-                    </span>
-                  </span>
+                  <LivePrice stock={stock} realtime={props.realtime} />
                 </TapButton>
                 {sorting && (
                   <span className="flex shrink-0 gap-1">
@@ -2405,8 +2566,9 @@ function GroupPanel(props: {
           </ul>
         )}
         <p className="pt-2 text-xs text-[var(--dim)]">
-          数据由同花顺金融数据 API 提供
-          {updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}
+          {props.realtime.sourceLabel
+            ? `价格：${props.realtime.sourceLabel}（盘中每 4 秒自动刷新），估值与分析由同花顺提供`
+            : `价格：同花顺${updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}`}
           。
           {sorting
             ? "点 ↑ ↓ 调整顺序，改完自动保存，排好点「完成排序」。"
@@ -2437,6 +2599,7 @@ function GroupPanel(props: {
 
 function HoldingsSection(props: {
   holdings: HomeStock[];
+  realtime: RealtimeState;
   refreshing: boolean;
   onRefresh: () => void;
   onOpen: (ref: StockRef) => void;
@@ -2512,25 +2675,16 @@ function HoldingsSection(props: {
                     {stock.assetType === "fund-etf" ? " · ETF" : ""}
                   </span>
                 </span>
-                <span className="shrink-0 text-right">
-                  <span className="num block text-base font-semibold">
-                    {fmtPrice(stock.favLastPrice)}
-                  </span>
-                  <span
-                    className="num block text-xs opacity-70"
-                    style={{ color: changeColor(stock.favChangePct) }}
-                  >
-                    {fmtPct(stock.favChangePct)}
-                  </span>
-                </span>
+                <LivePrice stock={stock} realtime={props.realtime} />
               </TapButton>
             </SwipeDeleteRow>
           ))}
         </ul>
       )}
       <p className="pt-2 text-xs text-[var(--dim)]">
-        数据由同花顺金融数据 API 提供
-        {updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}
+        {props.realtime.sourceLabel
+          ? `价格：${props.realtime.sourceLabel}（盘中每 4 秒自动刷新），估值与分析由同花顺提供`
+          : `价格：同花顺${updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}`}
         。名称旁标签为估值档位（低估/合理/偏高/高估，带「初」为初步判断，有分析时以分析档位为准）；点任意一只看六模块分析（战略、业务、财务、护城河、风险、估值），搜索可添加新持仓，左滑一行可移出持仓。
       </p>
     </section>
@@ -3160,6 +3314,7 @@ function StockList(props: {
   emptyText: string;
   stocks: HomeStock[];
   showPrice: boolean;
+  realtime: RealtimeState;
   onOpen: (ref: StockRef) => void;
   onPickGroup: (stock: HomeStock) => void;
   extra?: ReactNode;
@@ -3191,23 +3346,14 @@ function StockList(props: {
                     </span>
                     <span className="num block text-sm text-[var(--dim)]">
                       {stock.thscode}
-                      {props.showPrice && stock.favUpdatedAt
-                        ? ` · ${fmtTime(stock.favUpdatedAt)}`
-                        : ""}
                     </span>
                   </span>
                   {props.showPrice && (
-                    <span className="shrink-0 text-right">
-                      <span className="num block text-base font-semibold">
-                        {fmtPrice(stock.favLastPrice)}
-                      </span>
-                      <span
-                        className="num block text-sm"
-                        style={{ color: changeColor(stock.favChangePct) }}
-                      >
-                        {fmtPct(stock.favChangePct)}
-                      </span>
-                    </span>
+                    <LivePrice
+                      stock={stock}
+                      realtime={props.realtime}
+                      pctClassName="num block text-sm"
+                    />
                   )}
                 </TapButton>
                 <TapButton
@@ -3224,6 +3370,14 @@ function StockList(props: {
             );
           })}
         </ul>
+      )}
+      {props.showPrice && props.stocks.length > 0 && (
+        <p className="pt-2 text-xs text-[var(--dim)]">
+          {props.realtime.sourceLabel
+            ? `价格：${props.realtime.sourceLabel}（盘中每 4 秒自动刷新）`
+            : "价格：同花顺"}
+          。
+        </p>
       )}
     </section>
   );
@@ -3279,6 +3433,7 @@ function DetailView(props: {
   analysisError: string | null;
   onRefreshAnalysis: () => void;
   onRefresh: () => void;
+  realtime: RealtimeState;
 }) {
   const { refStock, detail } = props;
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -3298,6 +3453,16 @@ function DetailView(props: {
     }
   }
   const snap = detail?.snapshot.item ?? null;
+  // Header price follows 新浪实时行情 when available (polled in App);
+  // the overview snapshot card below stays on 同花顺.
+  const realtimeQuote = props.realtime.quotes.get(refStock.thscode);
+  const headerPrice = realtimeQuote?.price ?? snap?.lastPrice ?? null;
+  const headerChange = realtimeQuote
+    ? realtimeQuote.price - realtimeQuote.prevClose
+    : (snap?.priceChange ?? null);
+  const headerChangePct =
+    realtimeQuote?.changePct ?? snap?.priceChangeRatioPct ?? null;
+  const headerFlash = props.realtime.flash.get(refStock.thscode);
   const headerJudgment =
     detail && refStock.assetType !== "fund-etf"
       ? props.analysis
@@ -3367,17 +3532,30 @@ function DetailView(props: {
         </div>
       </div>
 
-      {(snap || headerJudgment) && (
+      {(headerPrice !== null || headerJudgment) && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 pt-3">
-          {snap && (
+          {headerPrice !== null && (
             <span
-              className="num text-3xl font-bold leading-none"
-              style={{ color: changeColor(snap.priceChangeRatioPct) }}
+              className="num -mx-1 rounded px-1 text-3xl font-bold leading-none transition-colors duration-700 motion-reduce:transition-none"
+              style={{
+                color: changeColor(headerChangePct),
+                backgroundColor:
+                  headerFlash === "up"
+                    ? "var(--tier-over-bg)"
+                    : headerFlash === "down"
+                      ? "var(--tier-low-bg)"
+                      : "transparent",
+              }}
             >
-              {fmtPrice(snap.lastPrice)}
+              {fmtPrice(headerPrice)}
               <span className="pl-2 text-base font-medium">
-                {fmtSigned(snap.priceChange)} {fmtPct(snap.priceChangeRatioPct)}
+                {fmtSigned(headerChange)} {fmtPct(headerChangePct)}
               </span>
+            </span>
+          )}
+          {realtimeQuote && props.realtime.sourceLabel && (
+            <span className="text-xs text-[var(--dim)]">
+              {props.realtime.sourceLabel}
             </span>
           )}
           {headerJudgment && <TierBadge tier={headerJudgment.tier} />}
