@@ -4278,13 +4278,20 @@ function FairValueBlock(props: {
   const low = fv.priceLow;
   const high = fv.priceHigh;
   const cur = fv.currentPrice;
+  // The axis must cover BOTH the fair-value band and the current price,
+  // with margin on each side, and every element (band, marker, labels)
+  // is placed by its true value on that scale. (The old label row used
+  // justify-between, which pinned the upper-bound label to the far
+  // right even when the current price was above it — making an
+  // overvalued price look like it sat inside the band.)
   let markerPct: number | null = null;
   let bandLeft = 0;
   let bandWidth = 100;
-  if (low !== null && high !== null && high > low) {
+  if (low !== null && high !== null && high >= low) {
     const lo = Math.min(low, cur ?? low);
     const hi = Math.max(high, cur ?? high);
-    const pad = (hi - lo) * 0.12 || 1;
+    const span = hi - lo || Math.max(Math.abs(hi) * 0.1, 1);
+    const pad = span * 0.18;
     const scaleMin = lo - pad;
     const scaleMax = hi + pad;
     bandLeft = ((low - scaleMin) / (scaleMax - scaleMin)) * 100;
@@ -4293,9 +4300,65 @@ function FairValueBlock(props: {
       markerPct = ((cur - scaleMin) / (scaleMax - scaleMin)) * 100;
     }
   }
+  // Position status + colour, matching the valuation-tier badges:
+  // below the band = 低估 green, inside = 合理 blue, above = 偏高
+  // orange, more than 30% above the upper bound = 高估 red.
+  let status: { text: string; color: string; bg: string } | null = null;
+  if (low !== null && high !== null && cur !== null && high > 0) {
+    if (cur < low) {
+      const pct = low > 0 ? ((low - cur) / low) * 100 : 0;
+      status = {
+        text: `低于下限 ${pct.toFixed(1)}%`,
+        color: "var(--tier-low)",
+        bg: "var(--tier-low-bg)",
+      };
+    } else if (cur > high) {
+      const pct = ((cur - high) / high) * 100;
+      status =
+        pct > 30
+          ? {
+              text: `高于上限 ${pct.toFixed(1)}%`,
+              color: "var(--tier-over)",
+              bg: "var(--tier-over-bg)",
+            }
+          : {
+              text: `高于上限 ${pct.toFixed(1)}%`,
+              color: "var(--tier-high)",
+              bg: "var(--tier-high-bg)",
+            };
+    } else {
+      status = {
+        text: "在合理区间内",
+        color: "var(--tier-fair)",
+        bg: "var(--tier-fair-bg)",
+      };
+    }
+  }
+  const markerColor = status?.color ?? "var(--tier-fair)";
+  // Band-end labels sit under their true tick positions; if the band is
+  // compressed (current price far away) nudge them apart so the two
+  // numbers never overlap on a phone-width track.
+  let lowLabelPct = bandLeft;
+  let highLabelPct = bandLeft + bandWidth;
+  if (highLabelPct - lowLabelPct < 30) {
+    const mid = (lowLabelPct + highLabelPct) / 2;
+    lowLabelPct = Math.max(14, mid - 15);
+    highLabelPct = Math.min(86, lowLabelPct + 30);
+    lowLabelPct = Math.max(14, highLabelPct - 30);
+  }
   return (
     <div className="mb-4 rounded-xl border border-[var(--border)] bg-[var(--surface-alt)] p-3.5">
-      <h3 className="text-sm font-semibold">合理估值应该是什么</h3>
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold">合理估值应该是什么</h3>
+        {status && (
+          <span
+            className="shrink-0 rounded-full px-2 py-0.5 text-xs font-semibold"
+            style={{ color: status.color, backgroundColor: status.bg }}
+          >
+            {status.text}
+          </span>
+        )}
+      </div>
       <dl className="grid grid-cols-3 gap-x-3 gap-y-3 pt-3">
         <Metric label="合理 PE" value={rangeText(fv.peLow, fv.peHigh, "倍")} />
         <Metric label="合理 PB" value={rangeText(fv.pbLow, fv.pbHigh, "倍")} />
@@ -4308,41 +4371,69 @@ function FairValueBlock(props: {
           }
         />
       </dl>
-      {low !== null && high !== null && (
+      {low !== null && high !== null && high >= low && (
         <div
-          className="relative mt-5 h-2.5 rounded-full bg-[var(--border)]"
+          className="mt-4"
           role="img"
-          aria-label={`合理股价区间 ${fmtPrice(low)} 到 ${fmtPrice(high)} 元${cur !== null ? `，当前价 ${fmtPrice(cur)} 元` : ""}`}
+          aria-label={`合理股价区间 ${fmtPrice(low)} 到 ${fmtPrice(high)} 元${cur !== null ? `，当前价 ${fmtPrice(cur)} 元${status ? `，${status.text}` : ""}` : ""}`}
         >
-          <div
-            className="absolute top-0 h-full rounded-full"
-            style={{
-              left: `${bandLeft}%`,
-              width: `${bandWidth}%`,
-              backgroundColor: "var(--tier-fair)",
-              opacity: 0.55,
-            }}
-          />
-          {markerPct !== null && cur !== null && (
+          {/* Current-price label above the track, centred on the
+              marker's true position (clamped so it never clips). */}
+          <div className="relative h-5">
+            {markerPct !== null && cur !== null && (
+              <span
+                className="num absolute bottom-0 -translate-x-1/2 whitespace-nowrap text-xs font-semibold"
+                style={{
+                  left: `clamp(46px, ${markerPct}%, calc(100% - 46px))`,
+                  color: markerColor,
+                }}
+              >
+                当前价 {fmtPrice(cur)} 元
+              </span>
+            )}
+          </div>
+          <div className="relative mt-1 h-2.5 rounded-full bg-[var(--border)]">
             <div
-              className="absolute -top-1 h-4.5 w-1 rounded-full"
+              className="absolute top-0 h-full rounded-full"
               style={{
-                left: `calc(${markerPct}% - 2px)`,
-                height: "1.125rem",
-                backgroundColor: "var(--accent)",
+                left: `${bandLeft}%`,
+                width: `${bandWidth}%`,
+                backgroundColor: "var(--tier-fair)",
+                opacity: 0.55,
               }}
-              title={`当前价 ${fmtPrice(cur)} 元`}
             />
-          )}
+            {markerPct !== null && cur !== null && (
+              <div
+                className="absolute top-1/2 h-4 w-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2"
+                style={{
+                  left: `${markerPct}%`,
+                  backgroundColor: markerColor,
+                  borderColor: "var(--surface)",
+                  boxShadow: "0 1px 4px rgb(0 0 0 / 0.35)",
+                }}
+                title={`当前价 ${fmtPrice(cur)} 元`}
+              />
+            )}
+          </div>
+          {/* Band-end labels below the track at their true positions,
+              so an above-band price visibly sits right of the upper
+              bound (and a below-band price left of the lower bound). */}
+          <div className="num relative mt-1.5 h-5 text-xs text-[var(--dim)]">
+            <span
+              className="absolute top-0 -translate-x-1/2 whitespace-nowrap"
+              style={{ left: `clamp(42px, ${lowLabelPct}%, calc(100% - 42px))` }}
+            >
+              区间下限 {fmtPrice(low)}
+            </span>
+            <span
+              className="absolute top-0 -translate-x-1/2 whitespace-nowrap"
+              style={{ left: `clamp(38px, ${highLabelPct}%, calc(100% - 38px))` }}
+            >
+              上限 {fmtPrice(high)} 元
+            </span>
+          </div>
         </div>
       )}
-      <div className="num flex justify-between pt-1.5 text-xs text-[var(--dim)]">
-        <span>合理区间 {fmtPrice(low)} 元</span>
-        {cur !== null && (
-          <span style={{ color: "var(--accent)" }}>当前价 {fmtPrice(cur)} 元</span>
-        )}
-        <span>{fmtPrice(high)} 元</span>
-      </div>
       {fv.position && (
         <p className="pt-2 text-sm font-medium leading-relaxed">{fv.position}</p>
       )}
