@@ -111,6 +111,11 @@ body {
 html,
 body,
 [data-generated-space-root] {
+  /* No iOS text autosizing (pass 14): WKWebView's default
+     text-size-adjust can inflate some blocks and recalculate on DOM
+     changes, reflowing text around a data landing. */
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
   overscroll-behavior-y: contain;
   /* No scroll anchoring: when a briefing landing changes the card's
      height above the viewport, the browser must not compensate

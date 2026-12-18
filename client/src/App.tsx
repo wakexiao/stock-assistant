@@ -6,6 +6,21 @@ import { api, type ApiResponse } from "./api";
 
 const FIELDS = actionFields<typeof Actions>();
 
+// Pass 14 （持仓列表和简报都消失了，然后重新渲染出来）: the SDK query
+// client marks EVERY query invalidated after any mutation succeeds
+// (refetchType "none" when the mutation has onSuccess/onSettled,
+// full refetch otherwise), and evicts an invalidated query the
+// moment its last observer detaches. So tapping 生成一期 marked
+// home + briefing + sector invalidated for the whole generation
+// wait; any remount/tab-switch/detail-open in that window evicted
+// them, and the recreated queries painted skeleton/empty until
+// their refetch landed — both sections disappearing and coming
+// back. Every mutation here already updates/invalidates exactly
+// the keys it affects (optimistic setQueryData, explicit
+// invalidateQueries, job polls, server broadcasts), so all of them
+// opt out of the SDK's blanket invalidation.
+const SKIP_AUTO_INVALIDATE = { skipAutoInvalidate: true };
+
 type Home = ApiResponse<typeof api, "getHome">;
 type HomeStock = Home["favorites"][number];
 type Detail = NonNullable<ApiResponse<typeof api, "getStockDetail">["detail"]>;
@@ -887,36 +902,62 @@ function saveUiState(state: Omit<UiState, "ts">) {
 // unchanged payloads so polling never churns storage.
 const QUERY_CACHE_PREFIX = "ge-gu-qc-v1:";
 const lastWrittenQueryCache = new Map<string, string>();
+// Pass 14 （持仓列表和简报都消失了，然后重新渲染出来， on 防闪13):
+// pass 12's seeds lived only in localStorage, and on the phone they
+// evidently did not survive whatever remount/reload happens during
+// the briefing wait — reproduced in the probe: reload with seeds
+// paints holdings+briefing in the first frame, reload without them
+// shows the skeleton (both sections gone) until getHome returns,
+// exactly the user's report. Storage in the host webview may be
+// ephemeral or unavailable, so the seeds now live first in module
+// memory (survives any React remount in the same JS context, no
+// storage involved), with localStorage + sessionStorage as backups
+// for a full reload. A section that has ever been seen can always
+// re-seed itself from memory; the skeleton is first-ever-load only.
+const retainedQueryData = new Map<string, unknown>();
 
 function readQueryCache<T>(key: string, maxAgeMs: number): T | null {
-  try {
-    const raw = localStorage.getItem(QUERY_CACHE_PREFIX + key);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as { ts?: unknown; data?: unknown };
-    if (
-      typeof parsed.ts !== "number" ||
-      Date.now() - parsed.ts > maxAgeMs ||
-      parsed.data == null
-    ) {
-      return null;
+  const retained = retainedQueryData.get(key);
+  if (retained != null) return retained as T;
+  for (const storage of [localStorage, sessionStorage]) {
+    try {
+      const raw = storage.getItem(QUERY_CACHE_PREFIX + key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as { ts?: unknown; data?: unknown };
+      if (
+        typeof parsed.ts !== "number" ||
+        Date.now() - parsed.ts > maxAgeMs ||
+        parsed.data == null
+      ) {
+        continue;
+      }
+      retainedQueryData.set(key, parsed.data);
+      return parsed.data as T;
+    } catch {
+      // Storage unavailable: try the next one, then memory only.
     }
-    return parsed.data as T;
-  } catch {
-    return null;
   }
+  return null;
 }
 
 function writeQueryCache(key: string, data: unknown): void {
+  // Memory first and unconditionally: this is the copy a remount
+  // re-seeds from even when web storage is ephemeral/unavailable.
+  retainedQueryData.set(key, data);
   try {
     const serialized = JSON.stringify(data);
     if (lastWrittenQueryCache.get(key) === serialized) return;
     lastWrittenQueryCache.set(key, serialized);
-    localStorage.setItem(
-      QUERY_CACHE_PREFIX + key,
-      JSON.stringify({ ts: Date.now(), data }),
-    );
+    const payload = JSON.stringify({ ts: Date.now(), data });
+    for (const storage of [localStorage, sessionStorage]) {
+      try {
+        storage.setItem(QUERY_CACHE_PREFIX + key, payload);
+      } catch {
+        // One storage full/unavailable: the other may still hold it.
+      }
+    }
   } catch {
-    // Storage unavailable/full: the in-memory cache still works.
+    // Unserializable payload: the in-memory copy above still works.
   }
 }
 
@@ -1598,8 +1639,16 @@ export function App() {
   });
   // Skeleton is a first-load-only surface. Once home data has been
   // seen, no later refetch/eviction may bring it back over content.
-  const homeEverLoadedRef = useRef(false);
+  // Pass 14: "seen" includes the retained in-memory seed, and the
+  // render below falls back to that retained payload whenever the
+  // query itself has no data (evicted/recreated mid-landing), so
+  // holdings + briefing can never disappear and reappear — worst
+  // case they keep showing the previous payload until the refetch
+  // lands in place.
+  const homeEverLoadedRef = useRef(retainedQueryData.has("home"));
   if (home.data) homeEverLoadedRef.current = true;
+  const homeData =
+    home.data ?? (retainedQueryData.get("home") as Home | undefined);
   // Persist the home payload for the next remount's first paint
   // (pass 12). Optimistic temp groups (negative ids) are transient:
   // never write a payload carrying one, or a reload would resurrect
@@ -1616,13 +1665,13 @@ export function App() {
   // only price cells whose stock moved update, in place.
   const realtimeCodesKey = useMemo(() => {
     const codes = new Set<string>();
-    for (const s of home.data?.holdings ?? []) codes.add(s.thscode);
-    for (const g of home.data?.groups ?? [])
+    for (const s of homeData?.holdings ?? []) codes.add(s.thscode);
+    for (const g of homeData?.groups ?? [])
       for (const s of g.stocks) codes.add(s.thscode);
-    for (const s of home.data?.recent ?? []) codes.add(s.thscode);
+    for (const s of homeData?.recent ?? []) codes.add(s.thscode);
     if (selected) codes.add(selected.thscode);
     return [...codes].join(",");
-  }, [home.data, selected]);
+  }, [homeData, selected]);
 
   // Persist the current position so a refresh/remount lands back here,
   // not on the holdings tab. Temporary optimistic group ids (negative)
@@ -1690,6 +1739,7 @@ export function App() {
   // the server the displayed prices already come from Sina, so only a
   // stale valuation snapshot justifies starting the job (pass 9).
   const refreshPrices = useMutation({
+    meta: SKIP_AUTO_INVALIDATE,
     mutationFn: (args: { force: boolean; sinaLive?: boolean }) =>
       api.refreshPrices({ force: args.force, sinaLive: args.sinaLive ?? false }),
     onSuccess: (data) => {
@@ -1777,6 +1827,7 @@ export function App() {
   // user taps, the server call only confirms. No home refetch on success,
   // so the current tab, scroll position and open stock never reset.
   const createGroup = useMutation({
+    meta: SKIP_AUTO_INVALIDATE,
     mutationFn: (args: { name: string; tempId: number }) =>
       api.createGroup({ name: args.name }),
     onMutate: (args) => {
@@ -1826,6 +1877,7 @@ export function App() {
     },
   });
   const createGroupAndAdd = useMutation({
+    meta: SKIP_AUTO_INVALIDATE,
     mutationFn: async (args: { name: string; ref: StockRef; tempId: number }) => {
       const group = await api.createGroup({ name: args.name });
       await api.toggleGroupMember({ groupId: group.id, ...args.ref });
@@ -1904,6 +1956,7 @@ export function App() {
     },
   });
   const renameGroup = useMutation({
+    meta: SKIP_AUTO_INVALIDATE,
     mutationFn: (args: { groupId: number; name: string }) =>
       api.renameGroup(args),
     onMutate: (args) => {
@@ -1933,6 +1986,7 @@ export function App() {
     },
   });
   const deleteGroup = useMutation({
+    meta: SKIP_AUTO_INVALIDATE,
     mutationFn: (groupId: number) => api.deleteGroup({ groupId }),
     onMutate: (groupId) => {
       const previous = queryClient.getQueryData<Home>(["home"]);
@@ -1974,6 +2028,7 @@ export function App() {
     },
   });
   const toggleGroupMember = useMutation({
+    meta: SKIP_AUTO_INVALIDATE,
     mutationFn: (args: { groupId: number; ref: StockRef }) =>
       api.toggleGroupMember({ groupId: args.groupId, ...args.ref }),
     onMutate: (args) => {
@@ -2062,6 +2117,7 @@ export function App() {
   // Reordering is optimistic: the home cache is rearranged immediately and
   // the server persists the same order; a failure resyncs from the server.
   const reorderGroups = useMutation({
+    meta: SKIP_AUTO_INVALIDATE,
     mutationFn: (groupIds: number[]) => api.reorderGroups({ groupIds }),
     onError: (error) => {
       setGroupSortError(
@@ -2071,6 +2127,7 @@ export function App() {
     },
   });
   const reorderGroupMembers = useMutation({
+    meta: SKIP_AUTO_INVALIDATE,
     mutationFn: (args: { groupId: number; thscodes: string[] }) =>
       api.reorderGroupMembers(args),
     onError: (error, args) => {
@@ -2083,6 +2140,7 @@ export function App() {
   });
 
   const search = useMutation({
+    meta: SKIP_AUTO_INVALIDATE,
     mutationFn: (q: string) => api.searchStocks({ q }),
     onSuccess: (data) => {
       if (data.status === "pending" && data.jobId) {
@@ -2135,6 +2193,7 @@ export function App() {
   }, [searchJob.data]);
 
   const startDetail = useMutation({
+    meta: SKIP_AUTO_INVALIDATE,
     mutationFn: (args: { ref: StockRef; force: boolean }) =>
       api.getStockDetail({ ...args.ref, force: args.force }),
     onSuccess: (data, args) => {
@@ -2199,6 +2258,7 @@ export function App() {
   }, [detailJob.data]);
 
   const startAnalysis = useMutation({
+    meta: SKIP_AUTO_INVALIDATE,
     mutationFn: (args: { ref: StockRef; force: boolean }) =>
       api.getAnalysis({ ...args.ref, force: args.force }),
     onSuccess: (data, args) => {
@@ -2253,6 +2313,7 @@ export function App() {
   const detailLoading = startDetail.isPending || pendingDetail !== null;
 
   const toggleHolding = useMutation({
+    meta: SKIP_AUTO_INVALIDATE,
     mutationFn: (ref: StockRef) => api.toggleHolding(ref),
     onMutate: (ref) => {
       setPendingHoldings((prev) => new Set(prev).add(ref.thscode));
@@ -2300,6 +2361,7 @@ export function App() {
   });
 
   const clearRecent = useMutation({
+    meta: SKIP_AUTO_INVALIDATE,
     mutationFn: () => api.clearRecent({}),
     onMutate: () => {
       const previous = queryClient.getQueryData<Home>(["home"]);
@@ -2357,7 +2419,7 @@ export function App() {
     };
   }, []);
 
-  const groups = home.data?.groups ?? [];
+  const groups = homeData?.groups ?? [];
   // Identity-stable derivations: keyed on content, not on home.data
   // identity. A price/briefing refetch replaces home.data but leaves
   // membership, holdings and group names untouched; deriving fresh
@@ -2365,10 +2427,10 @@ export function App() {
   // group picker and search rows on every background update.
   const membershipKey = useMemo(
     () =>
-      (home.data?.groups ?? [])
+      (homeData?.groups ?? [])
         .map((g) => `${g.id}:${g.stocks.map((st) => st.thscode).join(",")}`)
         .join(";"),
-    [home.data],
+    [homeData],
   );
   const memberGroupIds = useMemo(() => {
     const map = new Map<string, Set<number>>();
@@ -2388,9 +2450,9 @@ export function App() {
   const groupSummariesKey = useMemo(
     () =>
       JSON.stringify(
-        (home.data?.groups ?? []).map((g) => [g.id, g.name] as const),
+        (homeData?.groups ?? []).map((g) => [g.id, g.name] as const),
       ),
-    [home.data],
+    [homeData],
   );
   const groupSummaries = useMemo(
     () =>
@@ -2404,12 +2466,12 @@ export function App() {
       ? (groups.find((g) => g.id === activeTab) ?? null)
       : null;
   const effectiveTab: TabKey =
-    typeof activeTab === "number" && !activeGroup && home.data
+    typeof activeTab === "number" && !activeGroup && homeData
       ? "holdings"
       : activeTab;
   const holdingCodesKey = useMemo(
-    () => (home.data?.holdings ?? []).map((s) => s.thscode).join(","),
-    [home.data],
+    () => (homeData?.holdings ?? []).map((s) => s.thscode).join(","),
+    [homeData],
   );
   const holdingCodes = useMemo(
     () => new Set(holdingCodesKey ? holdingCodesKey.split(",") : []),
@@ -2739,7 +2801,7 @@ export function App() {
             <span className="truncate">{inputError || searchNote}</span>
           </p>
           {searchItems && searchItems.length > 0 && (
-            <ul className="mt-2 max-h-[55vh] touch-pan-y divide-y divide-[var(--border)] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+            <ul className="mt-2 max-h-[55svh] touch-pan-y divide-y divide-[var(--border)] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]">
               {searchItems.map((item) => (
                 <SearchRow
                   key={item.thscode}
@@ -2983,9 +3045,9 @@ export function App() {
             onRefreshAnalysis={refreshSelectedAnalysis}
             onRefresh={refreshSelectedDetail}
           />
-        ) : !home.data && home.isLoading && !homeEverLoadedRef.current ? (
+        ) : !homeData && home.isLoading && !homeEverLoadedRef.current ? (
           <HomeSkeleton />
-        ) : !home.data && home.error ? (
+        ) : !homeData && home.error ? (
           <div className="pt-8">
             <p role="alert" className="text-sm leading-relaxed text-[var(--up)]">
               持仓与自选加载失败：{home.error.message}
@@ -3007,14 +3069,14 @@ export function App() {
               </p>
             </section>
             <HoldingsSection
-              holdings={home.data?.holdings ?? EMPTY_STOCKS}
+              holdings={homeData?.holdings ?? EMPTY_STOCKS}
               refreshing={manualRefreshing || pendingPriceJob !== null}
               onRefresh={refreshListPrices}
               onOpen={openStock}
               onRemove={removeHolding}
             />
             <HoldingsBriefingSection
-              initialBriefing={home.data?.latestBriefing ?? null}
+              initialBriefing={homeData?.latestBriefing ?? null}
             />
             <SectorBoardsSection />
           </>
@@ -3022,12 +3084,12 @@ export function App() {
           <StockList
             title="最近查询"
             emptyText="查过的股票会出现在这里，点一下直接打开。"
-            stocks={home.data?.recent ?? EMPTY_STOCKS}
+            stocks={homeData?.recent ?? EMPTY_STOCKS}
             showPrice
             onOpen={openStock}
             onPickGroup={pickGroupForStock}
             onClear={
-              (home.data?.recent.length ?? 0) > 0 ? clearRecentList : undefined
+              (homeData?.recent.length ?? 0) > 0 ? clearRecentList : undefined
             }
             clearing={clearRecent.isPending}
           />
@@ -3054,7 +3116,7 @@ export function App() {
           <p className="pt-6 text-sm text-[var(--dim)]">正在加载自选组…</p>
         )}
 
-        {home.error && home.data && (
+        {home.error && homeData && (
           <p role="alert" className="pt-6 text-sm text-[var(--up)]">
             持仓与自选刷新失败：{home.error.message}（上方是上次的数据）
           </p>
@@ -3063,7 +3125,7 @@ export function App() {
         <footer className="pt-10 text-xs leading-relaxed text-[var(--dim)]">
           列表与详情头部价格为新浪实时行情（盘中每 4 秒刷新，接口异常时回退同花顺缓存），分析、估值与财务数据由同花顺金融数据 API 提供，美股板块为 Yahoo Finance
           主题/板块 ETF 代理行情，行情可能有延迟。页面内容仅供参考，不构成投资建议。
-          <span className="num block pt-1">版本标记 1218-防闪13 · 构建 12-18 20:14</span>
+          <span className="num block pt-1">版本标记 1218-防闪14 · 构建 12-18 20:26</span>
         </footer>
       </main>
     </div>
@@ -3956,7 +4018,14 @@ function LiveBriefingSection(props: {
         ? oldData
         : newData,
   });
-  const briefing = briefingQuery.data?.briefing ?? null;
+  // Pass 14: never let a seen briefing disappear. If the query is
+  // evicted/recreated mid-landing and momentarily has no data, keep
+  // rendering the last briefing this card showed (seed included)
+  // until the refetch lands in place.
+  const briefingFromQuery = briefingQuery.data?.briefing ?? null;
+  const lastBriefingRef = useRef<Briefing | null>(seedBriefing);
+  if (briefingFromQuery) lastBriefingRef.current = briefingFromQuery;
+  const briefing = briefingFromQuery ?? lastBriefingRef.current;
   // Persist each landed briefing for the next remount's seed.
   useEffect(() => {
     if (briefing) writeQueryCache(props.cacheKey, briefing);
@@ -4014,6 +4083,7 @@ function LiveBriefingSection(props: {
   );
   const handledJobRef = useRef<number | null>(null);
   const generate = useMutation({
+    meta: SKIP_AUTO_INVALIDATE,
     mutationFn: props.generate,
     onSuccess: (data) => {
       if (data.status === "pending" && data.jobId) {
@@ -4219,12 +4289,15 @@ const BriefingSection = memo(function BriefingSection(props: {
             inside the card it pushed the briefing text down when it
             appeared and back up when it left. */}
         <span
-          role="status"
-          className="min-w-0 flex-1 truncate text-right text-xs text-[var(--dim)]"
+          role={props.error ? "alert" : "status"}
+          title={props.error ?? undefined}
+          className="min-w-0 flex-1 truncate text-right text-xs"
+          style={{ color: props.error ? "var(--up)" : "var(--dim)" }}
         >
-          {props.generating
-            ? "正在取快讯与公告生成，通常一两分钟…"
-            : ""}
+          {props.error ??
+            (props.generating
+              ? "正在取快讯与公告生成，通常一两分钟…"
+              : "")}
         </span>
         <button
           type="button"
@@ -4243,11 +4316,9 @@ const BriefingSection = memo(function BriefingSection(props: {
         </button>
       </div>
       <div className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
-        {props.error && (
-          <p role="alert" className="pb-2 text-sm text-[var(--up)]">
-            {props.error}
-          </p>
-        )}
+        {/* Error lives in the header status slot above (pass 14): as a
+            paragraph here it grew/shrank the card when it appeared or
+            cleared on a landing, moving everything below. */}
         {briefing ? (
           <>
             {/* Fixed card geometry (pass 13): pass 12 only reserved a
@@ -4316,7 +4387,11 @@ const BriefingBody = memo(function BriefingBody({ body }: { body: string }) {
     // after any landing, only the text inside swaps.
     // overscroll-contain keeps the inner scroll from chaining into
     // the page scroller at its ends.
-    <div className="mt-3 h-[65vh] overflow-y-auto overscroll-contain pr-1 text-base leading-relaxed">
+    // 65svh, not 65vh (pass 14): vh tracks the phone browser chrome
+    // showing/hiding, so the expanded card resized — and everything
+    // below it reflowed — whenever the toolbar state changed around
+    // a landing. svh is the stable small-viewport height.
+    <div className="mt-3 h-[65svh] overflow-y-auto overscroll-contain pr-1 text-base leading-relaxed">
       {lines.map((line, index) => {
         const trimmed = line.trim();
         if (!trimmed) return null;
@@ -4478,6 +4553,7 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
     }
   }, [job.data, queryClient]);
   const refresh = useMutation({
+    meta: SKIP_AUTO_INVALIDATE,
     mutationFn: () => api.getSectorBoards({ force: true }),
     onSuccess: (data) => {
       if (data.status === "pending" && data.jobId) {
@@ -4496,7 +4572,14 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
     onError: (error) =>
       setJobError(error instanceof Error ? error.message : String(error)),
   });
-  const board = boards.data?.board ?? null;
+  // Pass 14: retained board fallback, same never-disappear rule as
+  // holdings/briefing — an evicted/recreated sector query keeps
+  // showing the last board instead of the skeleton.
+  const board =
+    boards.data?.board ??
+    (retainedQueryData.get("sector-boards") as SectorBoardsData | undefined)
+      ?.board ??
+    null;
   const updating = pendingJob !== null || refresh.isPending;
   // Group label from the server's mode: intraday is always today's
   // session; a close dated today (Asia/Shanghai) is 今日收盘， an older
