@@ -52,11 +52,8 @@
   --risk: #b42318;
   --risk-bg: #fff1f0;
   --risk-border: #f5c6c0;
-  /* Price-move tint behind the price digits only: deliberately much
-     paler than the tier badges — at the old saturation, many rows
-     tinting on every 4s poll read as the whole page flashing. */
-  --flash-up-bg: rgba(217, 45, 32, 0.08);
-  --flash-down-bg: rgba(7, 148, 85, 0.08);
+  /* No price-move flash tint: any tint fading in/out on every 4s poll
+     read as the list twinkling; only the digits change now. */
   --radius: 14px;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface-alt);
@@ -92,8 +89,6 @@
     --risk: #ff8a80;
     --risk-bg: #2b1210;
     --risk-border: #6e2a24;
-    --flash-up-bg: rgba(255, 64, 64, 0.14);
-    --flash-down-bg: rgba(0, 200, 83, 0.14);
   }
 }
 
@@ -117,6 +112,10 @@ html,
 body,
 [data-generated-space-root] {
   overscroll-behavior-y: contain;
+  /* Reserve the scrollbar gutter permanently: content height crossing
+     the viewport (briefing/board landing, tab switches) must not make
+     the scrollbar appear/disappear and shift the whole page sideways. */
+  scrollbar-gutter: stable;
 }
 
 .num {

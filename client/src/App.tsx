@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -27,35 +27,40 @@ type TabKey = "holdings" | "recent" | number;
 //
 // The quotes live in a tiny external store, NOT in App state
 // (2026-12-18 fix for "每次列表数据刷新页面都会闪一下"): when the poll
-// result was App state, every 4s poll re-rendered the whole page three
-// times (new quotes, flash on, flash off) and the phone webview
-// repainted everything — a visible full-page flash. Now each price
-// cell subscribes to its own stock's entry and re-renders only when
-// that stock's price actually moved; unchanged rows, the list, the
-// briefing and the sector board are never touched by a poll, and the
-// scroll position cannot move. A single failed/empty poll keeps the
-// last good quotes instead of flipping every row back to the 同花顺
-// price (that source flip was another whole-list flash); only a
-// sustained outage falls back, and meanwhile the source label keeps
-// showing the last quote time, so staleness stays visible.
+// result was App state, every 4s poll re-rendered the whole page and
+// the phone webview repainted everything — a visible full-page flash.
+// Now each price cell subscribes to its own stock's entry (per-code
+// listeners, so a poll wakes only the cells that moved, plus the
+// source-time label) and re-renders only when that stock's price
+// actually moved; unchanged rows, the list, the briefing and the
+// sector board are never touched by a poll, and the scroll position
+// cannot move. There is deliberately NO red/green flash tint on a
+// price move: the first fix kept a pale tint that faded after 600ms,
+// and with many rows moving every poll the list still twinkled
+// （闪烁） — the digit change itself is the signal. A single
+// failed/empty poll keeps the last good quotes instead of flipping
+// every row back to the 同花顺 price (that source flip was another
+// whole-list flash); only a sustained outage falls back, and
+// meanwhile the source label keeps showing the last quote time, so
+// staleness stays visible.
 type RealtimeQuote =
   ApiResponse<typeof api, "getRealtimeQuotes">["quotes"][number];
 
 interface RealtimeEntry {
   quote: RealtimeQuote | null;
-  // Direction of the latest price move, for the brief red/green tint
-  // on the price digits only; cleared shortly after each poll.
-  flash: "up" | "down" | null;
 }
 
-const EMPTY_REALTIME_ENTRY: RealtimeEntry = { quote: null, flash: null };
+const EMPTY_REALTIME_ENTRY: RealtimeEntry = { quote: null };
 
 const realtimeEntries = new Map<string, RealtimeEntry>();
 // "新浪实时 · 15:35:45" when quotes are live, null when falling back
 // to 同花顺 (callers then label the 同花顺 update time instead).
 let realtimeSourceLabel: string | null = null;
-const realtimeListeners = new Set<() => void>();
-let realtimeFlashTimer: number | undefined;
+// Per-code listeners: a poll notifies only the stocks whose price
+// moved (and the label listeners when the quote time ticks), never
+// every subscribed cell on the page.
+const realtimeEntryListeners = new Map<string, Set<() => void>>();
+const realtimeLabelListeners = new Set<() => void>();
 let realtimeRefetch: (() => void) | null = null;
 // Consecutive empty polls. One transient failure keeps the last good
 // quotes (no whole-list source flip); a sustained outage still falls
@@ -63,15 +68,36 @@ let realtimeRefetch: (() => void) | null = null;
 let realtimeEmptyPolls = 0;
 const REALTIME_FALLBACK_AFTER_EMPTY_POLLS = 3;
 
-function subscribeRealtime(listener: () => void): () => void {
-  realtimeListeners.add(listener);
+function subscribeRealtimeEntry(
+  thscode: string,
+  listener: () => void,
+): () => void {
+  let set = realtimeEntryListeners.get(thscode);
+  if (!set) {
+    set = new Set();
+    realtimeEntryListeners.set(thscode, set);
+  }
+  set.add(listener);
   return () => {
-    realtimeListeners.delete(listener);
+    set.delete(listener);
+    if (set.size === 0) realtimeEntryListeners.delete(thscode);
   };
 }
 
-function notifyRealtime(): void {
-  for (const listener of realtimeListeners) listener();
+function subscribeRealtimeLabel(listener: () => void): () => void {
+  realtimeLabelListeners.add(listener);
+  return () => {
+    realtimeLabelListeners.delete(listener);
+  };
+}
+
+function notifyRealtimeEntry(thscode: string): void {
+  const set = realtimeEntryListeners.get(thscode);
+  if (set) for (const listener of set) listener();
+}
+
+function notifyRealtimeLabel(): void {
+  for (const listener of realtimeLabelListeners) listener();
 }
 
 function applyRealtimeQuotes(quotes: RealtimeQuote[]): void {
@@ -84,15 +110,15 @@ function applyRealtimeQuotes(quotes: RealtimeQuote[]): void {
       realtimeEmptyPolls >= REALTIME_FALLBACK_AFTER_EMPTY_POLLS &&
       realtimeEntries.size > 0
     ) {
+      const codes = [...realtimeEntries.keys()];
       realtimeEntries.clear();
       realtimeSourceLabel = null;
-      notifyRealtime();
+      for (const code of codes) notifyRealtimeEntry(code);
+      notifyRealtimeLabel();
     }
     return;
   }
   realtimeEmptyPolls = 0;
-  let changed = false;
-  const flashed: string[] = [];
   for (const quote of quotes) {
     const prev = realtimeEntries.get(quote.thscode);
     if (
@@ -101,19 +127,12 @@ function applyRealtimeQuotes(quotes: RealtimeQuote[]): void {
       prev.quote.changePct === quote.changePct &&
       prev.quote.prevClose === quote.prevClose
     ) {
-      // Price did not move: keep the entry object identity so this
-      // row's cell does not re-render at all.
+      // Price did not move: keep the entry object identity and do not
+      // notify, so this row's cell does not re-render at all.
       continue;
     }
-    const flash =
-      prev?.quote && quote.price !== prev.quote.price
-        ? quote.price > prev.quote.price
-          ? "up"
-          : "down"
-        : null;
-    realtimeEntries.set(quote.thscode, { quote, flash });
-    changed = true;
-    if (flash) flashed.push(quote.thscode);
+    realtimeEntries.set(quote.thscode, { quote });
+    notifyRealtimeEntry(quote.thscode);
   }
   const latest = quotes.reduce((a, b) =>
     `${b.date} ${b.time}` > `${a.date} ${a.time}` ? b : a,
@@ -124,28 +143,13 @@ function applyRealtimeQuotes(quotes: RealtimeQuote[]): void {
       : `新浪行情 · ${latest.date.slice(5).replace("-", "月")}日 ${latest.time}`;
   if (label !== realtimeSourceLabel) {
     realtimeSourceLabel = label;
-    changed = true;
-  }
-  if (changed) notifyRealtime();
-  if (flashed.length > 0) {
-    window.clearTimeout(realtimeFlashTimer);
-    realtimeFlashTimer = window.setTimeout(() => {
-      let cleared = false;
-      for (const code of flashed) {
-        const entry = realtimeEntries.get(code);
-        if (entry?.flash) {
-          realtimeEntries.set(code, { quote: entry.quote, flash: null });
-          cleared = true;
-        }
-      }
-      if (cleared) notifyRealtime();
-    }, 600);
+    notifyRealtimeLabel();
   }
 }
 
 function useRealtimeEntry(thscode: string): RealtimeEntry {
   return useSyncExternalStore(
-    subscribeRealtime,
+    (listener) => subscribeRealtimeEntry(thscode, listener),
     () => realtimeEntries.get(thscode) ?? EMPTY_REALTIME_ENTRY,
     () => EMPTY_REALTIME_ENTRY,
   );
@@ -153,7 +157,7 @@ function useRealtimeEntry(thscode: string): RealtimeEntry {
 
 function useRealtimeSourceLabel(): string | null {
   return useSyncExternalStore(
-    subscribeRealtime,
+    subscribeRealtimeLabel,
     () => realtimeSourceLabel,
     () => null,
   );
@@ -197,30 +201,20 @@ function todayShanghai(now: Date): string {
 // Price + change% cell shared by holdings / watchlist / recent rows.
 // Prefers the Sina quote, falls back to the cached 同花顺 price. It
 // subscribes to its own stock's realtime entry, so a poll re-renders
-// only the cells whose price moved. The cell has a fixed width and
-// tabular digits, so a price gaining/losing a digit never shifts the
-// row layout; the move tint is a pale wash behind the price digits
-// only, never the whole row.
+// only the cells whose price moved — and only the digit text nodes
+// change: no background tint, no transition, nothing else on the row
+// repaints. The cell has a fixed width/height and tabular digits, so
+// a price gaining/losing a digit never shifts the row layout.
 const LivePrice = memo(function LivePrice(props: {
   stock: HomeStock;
   pctClassName?: string;
 }) {
-  const { quote, flash } = useRealtimeEntry(props.stock.thscode);
+  const { quote } = useRealtimeEntry(props.stock.thscode);
   const price = quote?.price ?? props.stock.favLastPrice;
   const changePct = quote?.changePct ?? props.stock.favChangePct;
   return (
-    <span className="w-[4.75rem] shrink-0 text-right">
-      <span
-        className="num -mx-1 block whitespace-nowrap rounded px-1 text-base font-semibold leading-6 transition-colors duration-300 motion-reduce:transition-none"
-        style={{
-          backgroundColor:
-            flash === "up"
-              ? "var(--flash-up-bg)"
-              : flash === "down"
-                ? "var(--flash-down-bg)"
-                : "transparent",
-        }}
-      >
+    <span className="flex h-11 w-[4.75rem] shrink-0 flex-col justify-center text-right">
+      <span className="num block whitespace-nowrap text-base font-semibold leading-6">
         {fmtPrice(price)}
       </span>
       <span
@@ -258,7 +252,13 @@ function PriceSourceText(props: {
 // re-renders App or the list — it only writes into the realtime store
 // above, and subscribed price cells update in place. Outside trading
 // hours a single fetch on open shows the latest close; no polling.
-function RealtimePoller(props: { codes: string[] }) {
+const RealtimePoller = memo(function RealtimePoller(props: {
+  codesKey: string;
+}) {
+  const codes = useMemo(
+    () => (props.codesKey ? props.codesKey.split(",") : []),
+    [props.codesKey],
+  );
   const [trading, setTrading] = useState(() => isTradingTime(new Date()));
   useEffect(() => {
     const timer = window.setInterval(
@@ -268,9 +268,9 @@ function RealtimePoller(props: { codes: string[] }) {
     return () => window.clearInterval(timer);
   }, []);
   const query = useQuery({
-    queryKey: ["realtime", props.codes.join(",")],
-    queryFn: () => api.getRealtimeQuotes({ thscodes: props.codes }),
-    enabled: props.codes.length > 0,
+    queryKey: ["realtime", props.codesKey],
+    queryFn: () => api.getRealtimeQuotes({ thscodes: codes }),
+    enabled: codes.length > 0,
     refetchInterval: trading ? 4000 : false,
     refetchOnWindowFocus: false,
     retry: false,
@@ -288,7 +288,7 @@ function RealtimePoller(props: { codes: string[] }) {
     };
   });
   return null;
-}
+});
 
 interface StockRef {
   thscode: string;
@@ -915,23 +915,26 @@ export function App() {
   const home = useQuery({
     queryKey: ["home"],
     queryFn: () => api.getHome({}),
-    // Refetch on invalidation (background job finished) or after a minute,
-    // not on every window focus.
+    // Refetch on invalidation (background job finished) only. A focus
+    // refetch after the stale window re-rendered the whole page (and
+    // could swap badges/briefing under the user's eyes) for data the
+    // realtime poll already keeps current.
     staleTime: 60 * 1000,
+    refetchOnWindowFocus: false,
   });
 
   // 新浪实时行情 codes: every stock on screen (holdings + watchlist
   // groups + recent + the open detail). The query itself lives in the
   // headless RealtimePoller so a poll never re-renders App or the list;
   // only price cells whose stock moved update, in place.
-  const realtimeCodes = useMemo(() => {
+  const realtimeCodesKey = useMemo(() => {
     const codes = new Set<string>();
     for (const s of home.data?.holdings ?? []) codes.add(s.thscode);
     for (const g of home.data?.groups ?? [])
       for (const s of g.stocks) codes.add(s.thscode);
     for (const s of home.data?.recent ?? []) codes.add(s.thscode);
     if (selected) codes.add(selected.thscode);
-    return [...codes];
+    return [...codes].join(",");
   }, [home.data, selected]);
 
   // Persist the current position so a refresh/remount lands back here,
@@ -1421,13 +1424,13 @@ export function App() {
     mutationFn: (q: string) => api.searchStocks({ q }),
     onSuccess: (data) => {
       if (data.status === "pending" && data.jobId) {
-        setSearchItems(null);
+        // Keep the previous results on screen while searching: blanking
+        // them collapsed the sticky header and jumped the page.
         setPendingSearch({ jobId: data.jobId, query: data.query });
         setSearchNote(`正在通过同花顺搜索「${data.query}」，稍等片刻…`);
         return;
       }
       if (data.status === "failed") {
-        setSearchItems(null);
         setSearchNote(`搜索失败：${data.error ?? "取数任务失败"}，请重试。`);
         return;
       }
@@ -1441,7 +1444,6 @@ export function App() {
       );
     },
     onError: (error) => {
-      setSearchItems(null);
       setSearchNote(`搜索失败：${error instanceof Error ? error.message : String(error)}`);
     },
   });
@@ -1702,7 +1704,7 @@ export function App() {
     search.mutate(q);
   }
 
-  function openStock(ref: StockRef) {
+  const openStock = useCallback((ref: StockRef) => {
     listScrollRef.current = pageScrollTop();
     setSelected(ref);
     // Cache-first: paint the last seen detail/analysis immediately,
@@ -1720,7 +1722,9 @@ export function App() {
     startDetail.mutate({ ref, force: false });
     startAnalysis.mutate({ ref, force: false });
     scrollPageTo(0);
-  }
+    // Mutation objects are stable; setters/refs are stable.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   function submitCreateGroup(event: FormEvent) {
     event.preventDefault();
@@ -1749,6 +1753,100 @@ export function App() {
     const y = listScrollRef.current;
     requestAnimationFrame(() => scrollPageTo(y));
   }
+
+  // Stable callbacks for the memoized home sections, so an App
+  // re-render (search typing, job polling, a home invalidation that
+  // only changed the briefing) does not repaint the holdings list,
+  // the briefing card and the sector board with it.
+  const refreshListPrices = useCallback(() => {
+    refreshPrices.mutate(true);
+    requestRealtimeRefetch();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const removeHolding = useCallback((stock: HomeStock) => {
+    toggleHolding.mutate(toRef(stock));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const generateHoldingsBriefing = useCallback(() => {
+    generateBriefing.mutate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const pickGroupForStock = useCallback((stock: HomeStock) => {
+    setPickerFor(toRef(stock));
+  }, []);
+  const clearRecentList = useCallback(() => {
+    clearRecent.mutate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const activeGroupId = activeGroup?.id ?? null;
+  const removeGroupMember = useCallback(
+    (stock: HomeStock) => {
+      if (activeGroupId !== null) {
+        toggleGroupMember.mutate({ groupId: activeGroupId, ref: toRef(stock) });
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeGroupId],
+  );
+  const renameActiveGroup = useCallback(
+    (name: string) => {
+      if (activeGroupId !== null) {
+        renameGroup.mutate({ groupId: activeGroupId, name });
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeGroupId],
+  );
+  const deleteActiveGroup = useCallback(() => {
+    if (activeGroupId !== null) deleteGroup.mutate(activeGroupId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeGroupId]);
+  const generateActiveGroupBriefing = useCallback(() => {
+    if (activeGroupId !== null) generateGroupBriefing.mutate(activeGroupId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeGroupId]);
+  const moveActiveGroupMember = useCallback(
+    (stock: HomeStock, direction: -1 | 1) => {
+      if (activeGroupId !== null) {
+        moveGroupMember(activeGroupId, stock.thscode, direction);
+      }
+    },
+    // moveGroupMember reads the current groups from App state.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeGroupId, groups],
+  );
+  const toggleSelectedGroup = useCallback(
+    (groupId: number) => {
+      if (selected) toggleGroupMember.mutate({ groupId, ref: selected });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [selected],
+  );
+  const createGroupAndAddSelected = useCallback(
+    (name: string) => {
+      if (selected) {
+        createGroupAndAdd.mutate({ name, ref: selected, tempId: -Date.now() });
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [selected],
+  );
+  const toggleSelectedHolding = useCallback(() => {
+    if (selected) toggleHolding.mutate(selected);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected]);
+  const refreshSelectedAnalysis = useCallback(() => {
+    if (selected) startAnalysis.mutate({ ref: selected, force: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected]);
+  const refreshSelectedDetail = useCallback(() => {
+    if (selected) startDetail.mutate({ ref: selected, force: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected]);
+  const detailErrorObj = useMemo(
+    () => (detailError ? new Error(detailError) : null),
+    [detailError],
+  );
 
   function moveGroup(groupId: number, direction: -1 | 1) {
     const ids = groups.map((g) => g.id);
@@ -1806,7 +1904,7 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
-      <RealtimePoller codes={realtimeCodes} />
+      <RealtimePoller codesKey={realtimeCodesKey} />
       {selected ? (
         <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--bg)] pt-safe">
           <div className="mx-auto flex w-full max-w-3xl items-center justify-between gap-3 px-4 pb-3 pt-3">
@@ -1839,10 +1937,10 @@ export function App() {
             <button
               type="submit"
               disabled={search.isPending || pendingSearch !== null}
-              className="shrink-0 rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium leading-5 text-[var(--on-accent)] disabled:opacity-60"
+              className="flex w-[5.75rem] shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] px-2 py-2 text-sm font-medium leading-5 text-[var(--on-accent)] disabled:opacity-60"
             >
               {search.isPending || pendingSearch ? (
-                <span className="flex items-center gap-1.5">
+                <span className="flex items-center gap-1.5 whitespace-nowrap">
                   <Spinner label="搜索中" /> 搜索中…
                 </span>
               ) : (
@@ -1850,22 +1948,19 @@ export function App() {
               )}
             </button>
           </form>
-          {inputError && (
-            <p role="alert" className="pt-1.5 text-[13px] text-[var(--up)]">
-              {inputError}
-            </p>
-          )}
-          {searchNote && (
-            <p
-              role="status"
-              className="flex items-center gap-1.5 pt-1.5 text-[13px] text-[var(--dim)]"
-            >
-              {(search.isPending || pendingSearch) && (
-                <Spinner label="搜索中" />
-              )}
-              {searchNote}
-            </p>
-          )}
+          {/* One reserved status line: the note appearing/disappearing
+              used to grow/shrink the sticky header and jump the whole
+              page under it. Fixed height, single line, always present. */}
+          <p
+            role={inputError ? "alert" : "status"}
+            className="flex h-[22px] items-center gap-1.5 overflow-hidden pt-1 text-[13px] leading-[18px]"
+            style={{ color: inputError ? "var(--up)" : "var(--dim)" }}
+          >
+            {!inputError && (search.isPending || pendingSearch) && (
+              <Spinner label="搜索中" />
+            )}
+            <span className="truncate">{inputError || searchNote}</span>
+          </p>
           {searchItems && searchItems.length > 0 && (
             <ul className="mt-2 max-h-[55vh] touch-pan-y divide-y divide-[var(--border)] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]">
               {searchItems.map((item) => (
@@ -1896,7 +1991,7 @@ export function App() {
                         pickerFor?.thscode === item.thscode ? null : item,
                       )
                     }
-                    className="shrink-0 rounded-full border border-[var(--border)] px-3 py-1 text-xs"
+                    className="flex w-[4.25rem] shrink-0 items-center justify-center rounded-full border border-[var(--border)] px-2 py-1 text-xs"
                     style={{
                       color: (memberGroupIds.get(item.thscode)?.size ?? 0) > 0
                         ? "var(--gold)"
@@ -1910,7 +2005,7 @@ export function App() {
                   <TapButton
                     ariaLabel={`${holdingCodes.has(item.thscode) ? "移出持仓" : "加入持仓"} ${item.name}`}
                     onTap={() => toggleHolding.mutate(item)}
-                    className="shrink-0 rounded-full border border-[var(--border)] px-3 py-1 text-xs"
+                    className="flex w-[4.25rem] shrink-0 items-center justify-center rounded-full border border-[var(--border)] px-2 py-1 text-xs"
                     style={{
                       color: holdingCodes.has(item.thscode)
                         ? "var(--accent)"
@@ -2084,7 +2179,7 @@ export function App() {
               <button
                 type="submit"
                 disabled={createGroup.isPending}
-                className="shrink-0 rounded-xl bg-[var(--accent)] px-5 py-3 text-base font-medium text-[var(--on-accent)] disabled:opacity-60"
+                className="w-[5.5rem] shrink-0 whitespace-nowrap rounded-xl bg-[var(--accent)] px-2 py-3 text-base font-medium text-[var(--on-accent)] disabled:opacity-60"
               >
                 {createGroup.isPending ? "创建中…" : "创建"}
               </button>
@@ -2128,7 +2223,7 @@ export function App() {
             refStock={selected}
             detail={detailData ?? undefined}
             isLoading={detailLoading}
-            error={detailError ? new Error(detailError) : null}
+            error={detailErrorObj}
             notice={
               pendingDetail
                 ? detailData
@@ -2139,27 +2234,37 @@ export function App() {
                   : undefined
             }
             groups={groups}
-            memberIds={memberGroupIds.get(selected.thscode) ?? new Set()}
+            memberIds={memberGroupIds.get(selected.thscode) ?? EMPTY_ID_SET}
             pickerError={createGroupError}
             creatingGroup={createGroupAndAdd.isPending}
             pendingToggles={pendingToggles}
             holdingPending={pendingHoldings.has(selected.thscode)}
-            onToggleGroup={(groupId) =>
-              toggleGroupMember.mutate({ groupId, ref: selected })
-            }
-            onCreateGroupAndAdd={(name) =>
-              createGroupAndAdd.mutate({ name, ref: selected, tempId: -Date.now() })
-            }
+            onToggleGroup={toggleSelectedGroup}
+            onCreateGroupAndAdd={createGroupAndAddSelected}
             isHolding={holdingCodes.has(selected.thscode)}
-            onToggleHolding={() => toggleHolding.mutate(selected)}
+            onToggleHolding={toggleSelectedHolding}
             analysis={analysisData}
             analysisLoading={analysisLoading}
             analysisError={analysisError}
-            onRefreshAnalysis={() =>
-              startAnalysis.mutate({ ref: selected, force: true })
-            }
-            onRefresh={() => startDetail.mutate({ ref: selected, force: true })}
+            onRefreshAnalysis={refreshSelectedAnalysis}
+            onRefresh={refreshSelectedDetail}
           />
+        ) : !home.data && home.isLoading ? (
+          <HomeSkeleton />
+        ) : !home.data && home.error ? (
+          <div className="pt-8">
+            <p role="alert" className="text-sm leading-relaxed text-[var(--up)]">
+              持仓与自选加载失败：{home.error.message}
+            </p>
+            <button
+              type="button"
+              aria-label="重试加载持仓与自选"
+              onClick={() => home.refetch()}
+              className="mt-3 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-1 text-sm"
+            >
+              重试
+            </button>
+          </div>
         ) : effectiveTab === "holdings" ? (
           <>
             <section className="pt-5">
@@ -2168,21 +2273,18 @@ export function App() {
               </p>
             </section>
             <HoldingsSection
-              holdings={home.data?.holdings ?? []}
-                refreshing={refreshPrices.isPending || pendingPriceJob !== null}
-              onRefresh={() => {
-                refreshPrices.mutate(true);
-                requestRealtimeRefetch();
-              }}
+              holdings={home.data?.holdings ?? EMPTY_STOCKS}
+              refreshing={refreshPrices.isPending || pendingPriceJob !== null}
+              onRefresh={refreshListPrices}
               onOpen={openStock}
-              onRemove={(stock) => toggleHolding.mutate(toRef(stock))}
+              onRemove={removeHolding}
             />
             <BriefingSection
               title="盘前简报"
               briefing={home.data?.latestBriefing ?? null}
               generating={generateBriefing.isPending || pendingBriefingJob !== null}
               error={briefingError}
-              onGenerate={() => generateBriefing.mutate()}
+              onGenerate={generateHoldingsBriefing}
               emptyText="还没有简报。交易日盘前会定时推送一期到聊天并同步到这里：市场研判、重要资讯、持仓动向三段，没变化的持仓不点名。也可以点「生成一期」现在就生成。"
             />
             <SectorBoardsSection />
@@ -2191,45 +2293,26 @@ export function App() {
           <StockList
             title="最近查询"
             emptyText="查过的股票会出现在这里，点一下直接打开。"
-            stocks={home.data?.recent ?? []}
+            stocks={home.data?.recent ?? EMPTY_STOCKS}
             showPrice
             onOpen={openStock}
-            onPickGroup={(stock) => setPickerFor(toRef(stock))}
-            extra={
-              (home.data?.recent.length ?? 0) > 0 ? (
-                <button
-                  type="button"
-                  aria-label="清空最近查询"
-                  disabled={clearRecent.isPending}
-                  onClick={() => clearRecent.mutate()}
-                  className="text-sm text-[var(--dim)] underline underline-offset-4 disabled:opacity-60"
-                >
-                  清空
-                </button>
-              ) : undefined
+            onPickGroup={pickGroupForStock}
+            onClear={
+              (home.data?.recent.length ?? 0) > 0 ? clearRecentList : undefined
             }
+            clearing={clearRecent.isPending}
           />
         ) : activeGroup ? (
           <GroupPanel
             key={activeGroup.id}
             group={activeGroup}
             refreshing={refreshPrices.isPending || pendingPriceJob !== null}
-            onRefresh={() => {
-              refreshPrices.mutate(true);
-              requestRealtimeRefetch();
-            }}
+            onRefresh={refreshListPrices}
             onOpen={openStock}
-            onRemoveMember={(stock) =>
-              toggleGroupMember.mutate({
-                groupId: activeGroup.id,
-                ref: toRef(stock),
-              })
-            }
-            onRename={(name) =>
-              renameGroup.mutate({ groupId: activeGroup.id, name })
-            }
+            onRemoveMember={removeGroupMember}
+            onRename={renameActiveGroup}
             renaming={renameGroup.isPending}
-            onDelete={() => deleteGroup.mutate(activeGroup.id)}
+            onDelete={deleteActiveGroup}
             deleting={deleteGroup.isPending}
             actionError={
               groupActionError?.groupId === activeGroup.id
@@ -2246,35 +2329,16 @@ export function App() {
                 ? groupBriefingError.message
                 : null
             }
-            onGenerateBriefing={() =>
-              generateGroupBriefing.mutate(activeGroup.id)
-            }
-            onMoveMember={(stock, direction) =>
-              moveGroupMember(activeGroup.id, stock.thscode, direction)
-            }
+            onGenerateBriefing={generateActiveGroupBriefing}
+            onMoveMember={moveActiveGroupMember}
           />
         ) : (
           <p className="pt-6 text-sm text-[var(--dim)]">正在加载自选组…</p>
         )}
 
-        {home.isLoading && (
-          <div className="pt-6" role="status" aria-label="正在加载持仓与自选">
-            <p className="flex items-center gap-2 text-sm text-[var(--dim)]">
-              <Spinner label="加载中" /> 正在加载持仓与自选…
-            </p>
-            <div className="mt-3 animate-pulse space-y-3 motion-reduce:animate-none">
-              {[0, 1, 2].map((i) => (
-                <div
-                  key={i}
-                  className="h-16 rounded-2xl border border-[var(--border)] bg-[var(--surface)]"
-                />
-              ))}
-            </div>
-          </div>
-        )}
-        {home.error && (
+        {home.error && home.data && (
           <p role="alert" className="pt-6 text-sm text-[var(--up)]">
-            持仓与自选加载失败：{home.error.message}
+            持仓与自选刷新失败：{home.error.message}（上方是上次的数据）
           </p>
         )}
 
@@ -2286,6 +2350,58 @@ export function App() {
     </div>
   );
 }
+
+// First-load placeholder shaped like the real holdings tab (intro,
+// title, 68px rows, briefing card) so content landing does not jump
+// the page. Static blocks only — a pulsing skeleton is itself a
+// flicker. Rendered instead of the tab content, never below it: the
+// empty states （还没有持仓/还没有简报） must not flash first.
+function HomeSkeleton() {
+  return (
+    <div role="status" aria-label="正在加载持仓与自选">
+      <section className="pt-5">
+        <p className="text-base leading-relaxed text-[var(--dim)]">
+          优先盯你的持仓：点开任意一只看 Muse 分析，盘前简报每天更新。也可以搜代码或名称查行情、估值和财报。
+        </p>
+      </section>
+      <section className="pt-8">
+        <div className="flex items-baseline justify-between gap-3">
+          <h2 className="text-lg font-semibold">我的持仓</h2>
+          <span className="flex items-center gap-1.5 text-sm text-[var(--dim)]">
+            <Spinner label="加载中" /> 加载中…
+          </span>
+        </div>
+        <ul className="mt-3 divide-y divide-[var(--border)] overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+          {[0, 1, 2, 3, 4, 5].map((i) => (
+            <li
+              key={i}
+              className="flex h-[68px] items-center justify-between px-4"
+            >
+              <span>
+                <span className="block h-4 w-24 rounded bg-[var(--surface-alt)]" />
+                <span className="mt-2 block h-3 w-16 rounded bg-[var(--surface-alt)]" />
+              </span>
+              <span>
+                <span className="block h-4 w-14 rounded bg-[var(--surface-alt)]" />
+                <span className="mt-2 block h-3 w-12 rounded bg-[var(--surface-alt)]" />
+              </span>
+            </li>
+          ))}
+        </ul>
+        <p className="mt-2 h-4 text-xs text-[var(--dim)]" />
+      </section>
+      <section className="pt-8">
+        <h2 className="text-lg font-semibold">盘前简报</h2>
+        <div className="mt-3 h-36 rounded-2xl border border-[var(--border)] bg-[var(--surface)]" />
+      </section>
+    </div>
+  );
+}
+
+// Stable empty list so memoized sections do not see a new array
+// identity on every App render before home data lands.
+const EMPTY_STOCKS: HomeStock[] = [];
+const EMPTY_ID_SET: Set<number> = new Set();
 
 function toRef(stock: HomeStock): StockRef {
   return {
@@ -2376,7 +2492,7 @@ function GroupPicker(props: {
                 aria-label={`${inGroup ? "把" : "把"} ${props.stock.name} ${inGroup ? "移出" : "加入"}自选组 ${group.name}`}
                 aria-pressed={inGroup}
                 onClick={() => props.onToggle(group.id)}
-                className="rounded-full px-4 py-2 text-sm font-medium"
+                className="inline-flex min-w-[5.5rem] items-center justify-center whitespace-nowrap rounded-full px-4 py-2 text-sm font-medium"
                 style={
                   inGroup
                     ? { background: "var(--accent)", color: "var(--on-accent)" }
@@ -2430,10 +2546,10 @@ function GroupPicker(props: {
         <button
           type="submit"
           disabled={props.creating}
-          className="shrink-0 rounded-xl border border-[var(--border)] px-4 py-2 text-sm disabled:opacity-60"
+          className="flex w-[6.5rem] shrink-0 items-center justify-center whitespace-nowrap rounded-xl border border-[var(--border)] px-2 py-2 text-sm disabled:opacity-60"
         >
           {props.creating ? (
-            <span className="flex items-center gap-2">
+            <span className="flex items-center gap-1.5 whitespace-nowrap">
               <Spinner label="创建中" /> 创建中…
             </span>
           ) : (
@@ -2450,7 +2566,7 @@ function GroupPicker(props: {
   );
 }
 
-function GroupPanel(props: {
+const GroupPanel = memo(function GroupPanel(props: {
   group: WatchlistGroup;
   refreshing: boolean;
   onRefresh: () => void;
@@ -2479,6 +2595,13 @@ function GroupPanel(props: {
     .filter((t): t is string => t !== null)
     .sort()
     .at(-1);
+  const groupBriefing = useMemo(
+    () =>
+      group.latestBriefing
+        ? { ...group.latestBriefing, source: "manual" }
+        : null,
+    [group.latestBriefing],
+  );
   return (
     <>
       <section className="pt-6">
@@ -2496,10 +2619,10 @@ function GroupPanel(props: {
                 aria-label={`刷新自选组 ${group.name} 行情`}
                 disabled={props.refreshing}
                 onClick={props.onRefresh}
-                className="text-sm text-[var(--dim)] underline underline-offset-4 disabled:opacity-60"
+                className="inline-flex w-16 items-center justify-center whitespace-nowrap text-sm text-[var(--dim)] underline underline-offset-4 disabled:opacity-60"
               >
                 {props.refreshing ? (
-                  <span className="flex items-center gap-1.5">
+                  <span className="flex items-center gap-1 whitespace-nowrap">
                     <Spinner label="刷新行情中" /> 刷新中…
                   </span>
                 ) : (
@@ -2606,7 +2729,7 @@ function GroupPanel(props: {
                 aria-label={`确认删除自选组 ${group.name}`}
                 disabled={props.deleting}
                 onClick={props.onDelete}
-                className="rounded-xl bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--on-accent)] disabled:opacity-60"
+                className="w-[5.5rem] whitespace-nowrap rounded-xl bg-[var(--accent)] px-2 py-2 text-sm font-medium text-[var(--on-accent)] disabled:opacity-60"
               >
                 {props.deleting ? "删除中…" : "确认删除"}
               </button>
@@ -2650,7 +2773,7 @@ function GroupPanel(props: {
                   onTap={() => {
                     if (!sorting) props.onOpen(toRef(stock));
                   }}
-                  className="flex min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
+                  className="flex min-h-[68px] min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
                 >
                   <span className="min-w-0">
                     <span className="flex items-center gap-1.5">
@@ -2690,12 +2813,17 @@ function GroupPanel(props: {
             ))}
           </ul>
         )}
-        <p className="pt-2 text-xs text-[var(--dim)]">
+        {/* Source line reserves two phone lines / one desktop line:
+            realtime label <-> 同花顺 fallback must not rewrap the note
+            and push the briefing below it up/down. */}
+        <p className="mt-2 min-h-8 text-xs leading-4 text-[var(--dim)] sm:min-h-4">
           <PriceSourceText
             valuationNote
             fallback={`价格：同花顺${updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}`}
           />
           。
+        </p>
+        <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
           {sorting
             ? "点 ↑ ↓ 调整顺序，改完自动保存，排好点「完成排序」。"
             : "名称旁标签为估值档位（低估/合理/偏高/高估，带「初」为初步判断），点任意一只看六模块分析（战略、业务、财务、护城河、风险、估值）；左滑一行可移出本组。"}
@@ -2704,11 +2832,7 @@ function GroupPanel(props: {
 
       <BriefingSection
         title={`「${group.name}」简报分析`}
-        briefing={
-          group.latestBriefing
-            ? { ...group.latestBriefing, source: "manual" }
-            : null
-        }
+        briefing={groupBriefing}
         generating={props.briefingGenerating}
         error={props.briefingError}
         onGenerate={props.onGenerateBriefing}
@@ -2721,9 +2845,9 @@ function GroupPanel(props: {
       />
     </>
   );
-}
+});
 
-function HoldingsSection(props: {
+const HoldingsSection = memo(function HoldingsSection(props: {
   holdings: HomeStock[];
   refreshing: boolean;
   onRefresh: () => void;
@@ -2754,10 +2878,10 @@ function HoldingsSection(props: {
             aria-label="刷新持仓行情"
             disabled={props.refreshing}
             onClick={props.onRefresh}
-            className="text-sm text-[var(--dim)] underline underline-offset-4 disabled:opacity-60"
+            className="inline-flex w-16 items-center justify-center whitespace-nowrap text-sm text-[var(--dim)] underline underline-offset-4 disabled:opacity-60"
           >
             {props.refreshing ? (
-                  <span className="flex items-center gap-1.5">
+                  <span className="flex items-center gap-1 whitespace-nowrap">
                     <Spinner label="刷新行情中" /> 刷新中…
                   </span>
                 ) : (
@@ -2786,7 +2910,7 @@ function HoldingsSection(props: {
               <TapButton
                 ariaLabel={`查看持仓 ${stock.name} ${stock.thscode} 的分析${stock.valuationTier ? `，估值${stock.valuationTier}` : ""}`}
                 onTap={() => props.onOpen(toRef(stock))}
-                className="flex min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
+                className="flex min-h-[68px] min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
               >
                 <span className="min-w-0">
                   <span className="flex items-center gap-1.5">
@@ -2806,18 +2930,21 @@ function HoldingsSection(props: {
           ))}
         </ul>
       )}
-      <p className="pt-2 text-xs text-[var(--dim)]">
+      <p className="mt-2 min-h-8 text-xs leading-4 text-[var(--dim)] sm:min-h-4">
         <PriceSourceText
           valuationNote
           fallback={`价格：同花顺${updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}`}
         />
-        。名称旁标签为估值档位（低估/合理/偏高/高估，带「初」为初步判断，有分析时以分析档位为准）；点任意一只看六模块分析（战略、业务、财务、护城河、风险、估值），搜索可添加新持仓，左滑一行可移出持仓。
+        。
+      </p>
+      <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+        名称旁标签为估值档位（低估/合理/偏高/高估，带「初」为初步判断，有分析时以分析档位为准）；点任意一只看六模块分析（战略、业务、财务、护城河、风险、估值），搜索可添加新持仓，左滑一行可移出持仓。
       </p>
     </section>
   );
-}
+});
 
-function BriefingSection(props: {
+const BriefingSection = memo(function BriefingSection(props: {
   title: string;
   briefing: Briefing | null;
   generating: boolean;
@@ -2830,17 +2957,28 @@ function BriefingSection(props: {
   const briefing = props.briefing;
   return (
     <section className="pt-8">
-      <div className="flex items-baseline justify-between gap-3">
-        <h2 className="text-lg font-semibold">{props.title}</h2>
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="shrink-0 text-lg font-semibold">{props.title}</h2>
+        {/* Generating status lives in the header row: as a paragraph
+            inside the card it pushed the briefing text down when it
+            appeared and back up when it left. */}
+        <span
+          role="status"
+          className="min-w-0 flex-1 truncate text-right text-xs text-[var(--dim)]"
+        >
+          {props.generating
+            ? "正在取快讯与公告生成，通常一两分钟…"
+            : ""}
+        </span>
         <button
           type="button"
           aria-label={props.generateLabel ?? "生成一期盘前简报"}
           disabled={props.generating}
           onClick={props.onGenerate}
-          className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-1 text-sm disabled:opacity-60"
+          className="flex w-[5.75rem] shrink-0 items-center justify-center whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-sm disabled:opacity-60"
         >
           {props.generating ? (
-            <span className="flex items-center gap-2">
+            <span className="flex items-center gap-1.5 whitespace-nowrap">
               <Spinner label="简报生成中" /> 生成中…
             </span>
           ) : (
@@ -2849,15 +2987,6 @@ function BriefingSection(props: {
         </button>
       </div>
       <div className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
-        {props.generating && (
-          <p
-            role="status"
-            className="flex items-center gap-2 pb-2 text-sm text-[var(--dim)]"
-          >
-            <Spinner label="简报生成中" />
-            正在取隔夜外围快讯、重要资讯和个股公告生成简报，通常需要一两分钟…
-          </p>
-        )}
         {props.error && (
           <p role="alert" className="pb-2 text-sm text-[var(--up)]">
             {props.error}
@@ -2882,16 +3011,16 @@ function BriefingSection(props: {
             </button>
           </>
         ) : (
-          !props.generating && (
-            <p className="text-sm leading-relaxed text-[var(--dim)]">
-              {props.emptyText}
-            </p>
-          )
+          <p className="min-h-[4.5rem] text-sm leading-relaxed text-[var(--dim)]">
+            {props.generating
+              ? "简报生成中，完成后会直接出现在这里。"
+              : props.emptyText}
+          </p>
         )}
       </div>
     </section>
   );
-}
+});
 
 // Briefing body: three sections （市场研判 / 重要资讯 / 持仓动向）; render
 // section heading lines bold, keep the rest as readable paragraphs.
@@ -2950,7 +3079,7 @@ function loadSectorMarket(): SectorMarket {
   }
 }
 
-function SectorBoardsSection() {
+const SectorBoardsSection = memo(function SectorBoardsSection() {
   const queryClient = useQueryClient();
   const [market, setMarket] = useState<SectorMarket>(loadSectorMarket);
   const pickMarket = (next: SectorMarket) => {
@@ -2969,6 +3098,7 @@ function SectorBoardsSection() {
     queryKey: ["sector-boards"],
     queryFn: () => api.getSectorBoards({ force: false }),
     staleTime: 60 * 1000,
+    refetchOnWindowFocus: false,
     // While either market is intraday, re-check every 5 minutes so an
     // open page keeps showing today's moves (the server only starts a
     // fetch job when its 5-minute intraday cache has expired).
@@ -3142,10 +3272,10 @@ function SectorBoardsSection() {
             style={statusStyle}
           >
             {statusKind === "intraday" && (
-              <span aria-hidden="true" className="relative flex h-1.5 w-1.5 sm:h-2 sm:w-2">
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-current opacity-60 motion-reduce:animate-none" />
-                <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-current sm:h-2 sm:w-2" />
-              </span>
+              <span
+                aria-hidden="true"
+                className="h-1.5 w-1.5 shrink-0 rounded-full bg-current sm:h-2 sm:w-2"
+              />
             )}
             <span className="sm:hidden">{statusShortText}</span>
             <span className="hidden sm:inline">{statusText}</span>
@@ -3171,7 +3301,7 @@ function SectorBoardsSection() {
                   aria-label={`查看${option.key === "a" ? "A股" : "美股"}热门板块`}
                   aria-pressed={active}
                   onClick={() => pickMarket(option.key)}
-                  className="min-h-7 whitespace-nowrap rounded-full px-2 text-xs font-semibold transition-colors sm:min-h-8 sm:px-3.5 sm:text-sm"
+                  className="min-h-7 whitespace-nowrap rounded-full px-2 text-xs font-semibold sm:min-h-8 sm:px-3.5 sm:text-sm"
                   style={
                     active
                       ? {
@@ -3191,7 +3321,7 @@ function SectorBoardsSection() {
             aria-label="刷新板块涨跌数据"
             disabled={updating}
             onClick={() => refresh.mutate()}
-            className="min-h-7 whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-xs disabled:opacity-60 sm:min-h-8 sm:px-3 sm:py-1 sm:text-sm"
+            className="flex min-h-7 w-10 items-center justify-center whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-1 py-0.5 text-xs disabled:opacity-60 sm:min-h-8 sm:w-[4.5rem] sm:px-2 sm:py-1 sm:text-sm"
           >
             {updating ? (
               <span className="flex items-center gap-1">
@@ -3207,17 +3337,28 @@ function SectorBoardsSection() {
         </div>
       </div>
       {boards.isLoading && !board && (
-        <div className="pt-3" role="status" aria-label="正在加载板块涨跌">
-          <p className="flex items-center gap-2 text-sm text-[var(--dim)]">
-            <Spinner label="加载中" /> 正在加载 A股热门板块与美股板块涨跌…
+        <div role="status" aria-label="正在加载板块涨跌">
+          {/* Reserved status line, same as the loaded board below. */}
+          <p className="mt-2 flex h-5 items-center gap-2 overflow-hidden text-sm leading-5 text-[var(--dim)]">
+            <Spinner label="加载中" />
+            <span className="truncate">正在加载 A股热门板块与美股板块涨跌…</span>
           </p>
-          <div className="mt-3 grid animate-pulse grid-cols-2 gap-2 motion-reduce:animate-none sm:grid-cols-3">
-            {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
-              <div
-                key={i}
-                className="h-14 rounded-xl border border-[var(--border)] bg-[var(--surface)]"
-              />
-            ))}
+          <div className="pt-5">
+            <div className="flex h-6 items-center justify-between gap-3">
+              <h3 className="text-base font-semibold">
+                {market === "a" ? "A股热门板块" : "美股板块"}
+              </h3>
+            </div>
+            <p className="mt-1 h-5 text-sm leading-5" />
+            <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
+              {Array.from({ length: 18 }, (_, i) => (
+                <div
+                  key={i}
+                  className="h-[58px] rounded-xl border border-[var(--border)] bg-[var(--surface)]"
+                />
+              ))}
+            </div>
+            <p className="mt-3 h-4 text-xs leading-4" />
           </div>
         </div>
       )}
@@ -3238,20 +3379,24 @@ function SectorBoardsSection() {
       )}
       {board && (
         <>
-          {updating && (
-            <p
-              role="status"
-              className="flex items-center gap-2 pt-2 text-sm text-[var(--dim)]"
-            >
-              <Spinner label="板块数据更新中" />
-              正在更新板块数据，下方先显示上次的数据…
-            </p>
-          )}
-          {jobError && (
-            <p role="alert" className="pt-2 text-sm text-[var(--up)]">
-              更新失败：{jobError}下方是上次的数据。
-            </p>
-          )}
+          {/* Reserved status line: the 5-minute intraday recheck used
+              to insert/remove this paragraph, shoving all 18 tiles
+              down and back up every cycle （抖动）. Height is fixed;
+              only the text changes. */}
+          <p
+            role={jobError && !updating ? "alert" : "status"}
+            className="mt-2 flex h-5 items-center gap-2 overflow-hidden text-sm leading-5"
+            style={{ color: jobError && !updating ? "var(--up)" : "var(--dim)" }}
+          >
+            {updating && <Spinner label="板块数据更新中" />}
+            <span className="truncate">
+              {updating
+                ? "正在更新板块数据，下方先显示上次的数据…"
+                : jobError
+                  ? `更新失败：${jobError}下方是上次的数据。`
+                  : ""}
+            </span>
+          </p>
           {market === "a" ? (
             <SectorGroup
               title="A股热门板块"
@@ -3267,7 +3412,7 @@ function SectorBoardsSection() {
               updatedAt={board.us.fetchedAt ?? board.fetchedAt}
             />
           )}
-          <p className="pt-3 text-xs leading-relaxed text-[var(--dim)]">
+          <p className="min-h-11 pt-3 text-xs leading-4 text-[var(--dim)] sm:min-h-7">
             更新于{" "}
             {fmtDateTime(
               (market === "a" ? board.aShare.fetchedAt : board.us.fetchedAt) ??
@@ -3310,9 +3455,9 @@ function SectorBoardsSection() {
       )}
     </section>
   );
-}
+});
 
-function SectorGroup(props: {
+const SectorGroup = memo(function SectorGroup(props: {
   title: string;
   dateLabel: string;
   group: SectorGroupData;
@@ -3334,16 +3479,14 @@ function SectorGroup(props: {
       : null;
   return (
     <div className="pt-5">
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+      <div className="flex h-6 items-center justify-between gap-3">
         <h3 className="text-base font-semibold">{props.title}</h3>
-        {intraday && (
-          <span className="text-sm text-[var(--dim)]">
-            更新于 {fmtTime(props.updatedAt)}
-          </span>
-        )}
+        <span className="num whitespace-nowrap text-sm text-[var(--dim)]">
+          {intraday ? `更新于 ${fmtTime(props.updatedAt)}` : ""}
+        </span>
       </div>
-      {leader && laggard && leader.code !== laggard.code && (
-        <p className="pt-1 text-sm text-[var(--dim)]">
+      {leader && laggard && leader.code !== laggard.code ? (
+        <p className="mt-1 h-5 overflow-hidden text-sm leading-5 text-[var(--dim)]">
           领涨 {leader.name}{" "}
           <span
             className="num font-medium"
@@ -3359,6 +3502,8 @@ function SectorGroup(props: {
             {fmtPct(laggard.changePct)}
           </span>
         </p>
+      ) : (
+        <p className="mt-1 h-5 text-sm leading-5" />
       )}
       {group.error && (
         <p
@@ -3374,19 +3519,19 @@ function SectorGroup(props: {
             <li
               key={item.code}
               title={`${item.indexName} ${item.code}`}
-              className="rounded-xl border border-[var(--border)] bg-[var(--surface-alt)] px-2.5 py-2.5 sm:px-3"
+              className="h-[58px] rounded-xl border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-2.5 sm:px-3"
             >
               <span className="flex items-center justify-between gap-2">
-                <span className="flex min-w-0 items-center gap-1.5">
+                <span className="flex min-w-0 items-center gap-1">
                   <span aria-hidden="true" className="shrink-0">
                     {item.icon}
                   </span>
-                  <span className="truncate text-[13px] font-medium sm:text-[15px]">
+                  <span className="truncate text-[13px] font-medium leading-5 sm:text-[15px]">
                     {item.name}
                   </span>
                 </span>
                 <span
-                  className="num shrink-0 text-[13px] font-semibold sm:text-[15px]"
+                  className="num w-[4.5rem] shrink-0 whitespace-nowrap text-right text-[13px] font-semibold leading-5 sm:w-[5.5rem] sm:text-[15px]"
                   style={{ color: changeColor(item.changePct) }}
                   aria-label={
                     item.changePct === null
@@ -3399,21 +3544,21 @@ function SectorGroup(props: {
                     : `${item.changePct > 0 ? "▲" : item.changePct < 0 ? "▼" : "—"} ${fmtPct(item.changePct)}`}
                 </span>
               </span>
-              <span className="block truncate pt-0.5 text-[11px] text-[var(--dim)]">
+              <span className="block truncate pt-0.5 text-[11px] leading-4 text-[var(--dim)]">
                 {item.indexName} · {item.code}
               </span>
             </li>
           ))}
         </ul>
       )}
-      <p className="pt-2 text-xs text-[var(--dim)]">
+      <p className="mt-2 h-4 overflow-hidden text-xs leading-4 text-[var(--dim)]">
         数据由{group.source}提供 · {props.dateLabel}
         {intraday ? "涨跌（对上一交易日收盘）" : "收盘涨跌"}
         {group.tradeDate ? `（${fmtTradeDate(group.tradeDate)}）` : ""}
       </p>
     </div>
   );
-}
+});
 
 // "2026-12-14" -> "12月14日" (trade dates are plain calendar dates, no
 // timezone conversion).
@@ -3435,20 +3580,31 @@ function fmtTradeDateShort(isoDate: string): string {
   return `${month}/${day}`;
 }
 
-function StockList(props: {
+const StockList = memo(function StockList(props: {
   title: string;
   emptyText: string;
   stocks: HomeStock[];
   showPrice: boolean;
   onOpen: (ref: StockRef) => void;
   onPickGroup: (stock: HomeStock) => void;
-  extra?: ReactNode;
+  onClear?: () => void;
+  clearing?: boolean;
 }) {
   return (
     <section className="pt-8">
       <div className="flex items-baseline justify-between gap-3">
         <h2 className="text-lg font-semibold">{props.title}</h2>
-        {props.extra}
+        {props.onClear && (
+          <button
+            type="button"
+            aria-label="清空最近查询"
+            disabled={props.clearing}
+            onClick={props.onClear}
+            className="text-sm text-[var(--dim)] underline underline-offset-4 disabled:opacity-60"
+          >
+            清空
+          </button>
+        )}
       </div>
       {props.stocks.length === 0 ? (
         <p className="pt-3 text-sm leading-relaxed text-[var(--dim)]">
@@ -3463,7 +3619,7 @@ function StockList(props: {
                 <TapButton
                   ariaLabel={`查看 ${stock.name} ${stock.thscode}`}
                   onTap={() => props.onOpen(toRef(stock))}
-                  className="flex min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
+                  className="flex min-h-[68px] min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
                 >
                   <span className="min-w-0">
                     <span className="block truncate text-base font-medium">
@@ -3483,7 +3639,7 @@ function StockList(props: {
                 <TapButton
                   ariaLabel={`选择自选组 ${stock.name}`}
                   onTap={() => props.onPickGroup(stock)}
-                  className="shrink-0 rounded-full border border-[var(--border)] px-3 py-1 text-xs"
+                  className="flex w-[4.25rem] shrink-0 items-center justify-center rounded-full border border-[var(--border)] px-2 py-1 text-xs"
                   style={{
                     color: inWatchlist ? "var(--gold)" : "var(--dim)",
                   }}
@@ -3496,14 +3652,14 @@ function StockList(props: {
         </ul>
       )}
       {props.showPrice && props.stocks.length > 0 && (
-        <p className="pt-2 text-xs text-[var(--dim)]">
+        <p className="mt-2 h-4 overflow-hidden text-xs leading-4 text-[var(--dim)]">
           <PriceSourceText fallback="价格：同花顺" />
           。
         </p>
       )}
     </section>
   );
-}
+});
 
 // Detail page tabs: the data outgrew one scrolling page, so it is grouped
 // like the home tabs — 概览 / 分析 / 板块同行 / 公司. The chosen tab is
@@ -3543,47 +3699,42 @@ function DetailHeaderPrice(props: {
   snapPrice: number | null;
   snapChange: number | null;
   snapChangePct: number | null;
-  hasExtras: boolean;
   children?: ReactNode;
 }) {
-  const { quote, flash } = useRealtimeEntry(props.thscode);
+  const { quote } = useRealtimeEntry(props.thscode);
   const sourceLabel = useRealtimeSourceLabel();
   const price = quote?.price ?? props.snapPrice;
   const change = quote ? quote.price - quote.prevClose : props.snapChange;
   const changePct = quote?.changePct ?? props.snapChangePct;
-  if (price === null && !props.hasExtras) return null;
+  // Fixed two-row block, always rendered (even before the first quote
+  // lands): price row + source row. The source label appearing when
+  // Sina first answers, the tier/risk badges arriving with the
+  // analysis, and price digits changing width must none of them move
+  // the content below. No flash tint — digits only.
   return (
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 pt-3">
-      {price !== null && (
+    <div className="pt-3">
+      <div className="flex h-9 items-center gap-3">
         <span
-          className="num -mx-1 whitespace-nowrap rounded px-1 text-3xl font-bold leading-none transition-colors duration-300 motion-reduce:transition-none"
-          style={{
-            color: changeColor(changePct),
-            backgroundColor:
-              flash === "up"
-                ? "var(--flash-up-bg)"
-                : flash === "down"
-                  ? "var(--flash-down-bg)"
-                  : "transparent",
-          }}
+          className="num min-w-[13rem] whitespace-nowrap text-3xl font-bold leading-none"
+          style={{ color: changeColor(changePct) }}
         >
-          {fmtPrice(price)}
-          <span className="pl-2 text-base font-medium">
-            {fmtSigned(change)} {fmtPct(changePct)}
-          </span>
+          {price !== null ? fmtPrice(price) : "--"}
+          {price !== null && (
+            <span className="pl-2 text-base font-medium">
+              {fmtSigned(change)} {fmtPct(changePct)}
+            </span>
+          )}
         </span>
-      )}
-      {quote && sourceLabel && (
-        <span className="num whitespace-nowrap text-xs text-[var(--dim)]">
-          {sourceLabel}
-        </span>
-      )}
-      {props.children}
+        {props.children}
+      </div>
+      <p className="num mt-1.5 h-4 overflow-hidden whitespace-nowrap text-xs leading-4 text-[var(--dim)]">
+        {quote && sourceLabel ? sourceLabel : "价格：同花顺"}
+      </p>
     </div>
   );
 }
 
-function DetailView(props: {
+const DetailView = memo(function DetailView(props: {
   refStock: StockRef;
   detail: Detail | undefined;
   isLoading: boolean;
@@ -3651,7 +3802,7 @@ function DetailView(props: {
             type="button"
             aria-label={`${props.isHolding ? "移出持仓" : "加入持仓"} ${refStock.name}`}
             onClick={props.onToggleHolding}
-            className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm"
+            className="flex w-[4.5rem] items-center justify-center whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-2 text-sm"
             style={{ color: props.isHolding ? "var(--accent)" : undefined }}
           >
             {props.holdingPending ? (
@@ -3667,7 +3818,7 @@ function DetailView(props: {
             aria-label={`选择自选组 ${refStock.name}`}
             aria-expanded={pickerOpen}
             onClick={() => setPickerOpen(!pickerOpen)}
-            className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm"
+            className="flex w-[4.5rem] items-center justify-center whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-2 text-sm"
             style={{
               color: props.memberIds.size > 0 ? "var(--gold)" : undefined,
             }}
@@ -3679,10 +3830,10 @@ function DetailView(props: {
             aria-label="刷新数据"
             disabled={props.isLoading}
             onClick={props.onRefresh}
-            className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm disabled:opacity-60"
+            className="flex w-[5.5rem] items-center justify-center whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-2 text-sm disabled:opacity-60"
           >
             {props.isLoading ? (
-              <span className="flex items-center gap-2">
+              <span className="flex items-center gap-1.5 whitespace-nowrap">
                 <Spinner label="取数中" /> 取数中…
               </span>
             ) : (
@@ -3697,10 +3848,6 @@ function DetailView(props: {
         snapPrice={snap?.lastPrice ?? null}
         snapChange={snap?.priceChange ?? null}
         snapChangePct={snap?.priceChangeRatioPct ?? null}
-        hasExtras={Boolean(
-          headerJudgment ||
-            (props.analysis?.hasRisk && props.analysis.risks.length > 0),
-        )}
       >
         {headerJudgment && <TierBadge tier={headerJudgment.tier} />}
         {props.analysis?.hasRisk && props.analysis.risks.length > 0 && (
@@ -3730,25 +3877,29 @@ function DetailView(props: {
         />
       )}
 
-      {props.notice && (
-        <p
-          role="status"
-          className="flex items-center gap-2 pt-3 text-sm text-[var(--dim)]"
-        >
-          {props.isLoading && <Spinner label="取数中" />}
-          {props.notice}
-        </p>
-      )}
+      {/* Reserved notice line: refresh starting/finishing must not
+          push the detail content down/up. */}
+      <p
+        role="status"
+        className="mt-3 flex h-5 items-center gap-2 overflow-hidden text-sm leading-5"
+        style={{
+          color:
+            props.error && detail ? "var(--up)" : "var(--dim)",
+        }}
+      >
+        {props.isLoading && props.notice && <Spinner label="取数中" />}
+        <span className="truncate">{props.notice ?? ""}</span>
+      </p>
       {props.isLoading && !detail && (
         <div className="pt-8" role="status" aria-label="正在向同花顺取数">
           <p className="flex items-center justify-center gap-2 text-center text-base text-[var(--dim)]">
             <Spinner label="取数中" />
             正在向同花顺取数：行情、走势、估值、财报，通常需要一两分钟…
           </p>
-          <div className="mt-6 animate-pulse space-y-4 motion-reduce:animate-none">
-            <div className="h-36 rounded-2xl border border-[var(--border)] bg-[var(--surface)]" />
-            <div className="h-28 rounded-2xl border border-[var(--border)] bg-[var(--surface)]" />
-            <div className="h-44 rounded-2xl border border-[var(--border)] bg-[var(--surface)]" />
+          <div className="mt-6 space-y-4">
+            <div className="h-56 rounded-2xl border border-[var(--border)] bg-[var(--surface)]" />
+            <div className="h-32 rounded-2xl border border-[var(--border)] bg-[var(--surface)]" />
+            <div className="h-64 rounded-2xl border border-[var(--border)] bg-[var(--surface)]" />
           </div>
         </div>
       )}
@@ -3981,7 +4132,7 @@ function DetailView(props: {
       )}
     </section>
   );
-}
+});
 
 // ---- valuation tier （低估 / 合理 / 偏高 / 高估） ----
 // One judgment, two places: the badge in the 估值 section and the tier in
@@ -4192,7 +4343,7 @@ function ValuationTierBanner(props: {
     >
       <TierBadge tier={judgment.tier} big />
       <div className="min-w-0">
-        <p className="text-sm leading-relaxed">{judgment.basis}</p>
+        <p className="min-h-10 text-sm leading-relaxed">{judgment.basis}</p>
         <p className="pt-1 text-xs text-[var(--dim)]">
           {judgment.source === "analysis"
             ? props.analysis && props.analysis.valuationStandard < 2
@@ -4255,7 +4406,7 @@ function RecommendationSection(props: {
       {!rec ? (
         <p
           role="status"
-          className="flex items-center gap-2 text-sm leading-relaxed text-[var(--dim)]"
+          className="flex min-h-[6rem] items-start gap-2 text-sm leading-relaxed text-[var(--dim)]"
         >
           {props.loading && <Spinner label="计算技术指标中" />}
           {props.loading
@@ -4283,9 +4434,9 @@ function RecommendationSection(props: {
               条件满足 {rec.satisfiedCount}/{rec.totalConditions}
             </span>
             {rec.asOf && (
-              <span className="text-xs text-[var(--dim)]">
+              <span className="num whitespace-nowrap text-xs text-[var(--dim)]">
                 指标截至 {rec.asOf} 日K
-                {props.analysisLoading ? " · 分析生成中，档位可能更新" : ""}
+                {props.analysisLoading ? " · 分析生成中" : ""}
               </span>
             )}
           </div>
@@ -4390,8 +4541,8 @@ type Profile = NonNullable<Analysis["profile"]>;
 
 function rangeText(low: number | null, high: number | null, unit: string): string {
   if (low === null && high === null) return "--";
-  if (low === null || high === null) return `${fmtRatio(low ?? high)} ${unit}`;
-  return `${fmtRatio(low)}–${fmtRatio(high)} ${unit}`;
+  if (low === null || high === null) return `${fmtRatio(low ?? high)}${unit}`;
+  return `${fmtRatio(low)}–${fmtRatio(high)}${unit}`;
 }
 
 function FairValueBlock(props: {
@@ -4401,7 +4552,7 @@ function FairValueBlock(props: {
   const fv = props.analysis?.profile?.fairValue ?? null;
   if (!fv) {
     return (
-      <p className="pb-4 text-sm leading-relaxed text-[var(--dim)]">
+      <p className="min-h-[8.5rem] pb-4 text-sm leading-relaxed text-[var(--dim)]">
         {props.analysisLoading
           ? "合理估值区间生成中：Muse 正在结合盈利增速、ROE 与板块水平推导…"
           : "合理估值区间随 Muse 分析一并生成，生成后在这里标注合理 PE/PB 与合理股价区间。"}
@@ -4502,14 +4653,15 @@ function FairValueBlock(props: {
           </span>
         )}
       </div>
-      <dl className="grid grid-cols-3 gap-x-3 gap-y-3 pt-3">
+      <dl className="grid grid-cols-2 gap-x-3 gap-y-3 pt-3 sm:grid-cols-3">
         <Metric label="合理 PE" value={rangeText(fv.peLow, fv.peHigh, "倍")} />
         <Metric label="合理 PB" value={rangeText(fv.pbLow, fv.pbHigh, "倍")} />
         <Metric
+          className="col-span-2 sm:col-span-1"
           label="合理股价区间"
           value={
             low !== null || high !== null
-              ? `${fmtPrice(low)}–${fmtPrice(high)} 元`
+              ? `${fmtPrice(low)}–${fmtPrice(high)}元`
               : "--"
           }
         />
@@ -4633,7 +4785,7 @@ function ProfileSections(props: {
               : "主营业务与股东户数"
         }
       >
-        <p className="text-sm leading-relaxed text-[var(--dim)]">
+        <p className="min-h-[6rem] text-sm leading-relaxed text-[var(--dim)]">
           {props.analysisLoading
             ? "Muse 正在查所属板块与同行对比、股东户数和营收构成，通常需要一两分钟…"
             : "随 Muse 分析一并生成：所属板块与同行对比、股东户数、公司主要靠什么营收。"}
@@ -4707,7 +4859,12 @@ function ProfileSections(props: {
                 <h3 className="text-sm font-semibold text-[var(--dim)]">
                   代表性同行对比
                 </h3>
-                <table className="mt-2 w-full text-sm">
+                <table className="mt-2 w-full table-fixed text-sm">
+                  <colgroup>
+                    <col className="w-[46%]" />
+                    <col className="w-[27%]" />
+                    <col className="w-[27%]" />
+                  </colgroup>
                   <thead>
                     <tr className="border-b border-[var(--border)] text-left text-xs text-[var(--dim)]">
                       <th scope="col" className="py-2 pr-2 font-medium">公司</th>
@@ -4920,7 +5077,7 @@ function VerdictCard(props: {
       </div>
       {a ? (
         <>
-          <p className="pt-3 text-base font-medium leading-relaxed">{a.verdict}</p>
+          <p className="min-h-12 pt-3 text-base font-medium leading-relaxed">{a.verdict}</p>
           {a.hasRisk && a.risks.length > 0 && (
             <button
               type="button"
@@ -4933,7 +5090,7 @@ function VerdictCard(props: {
             </button>
           )}
           {(a.valuationStandard < 2 || a.frameworkVersion < 3) && (
-            <p className="flex items-center gap-2 pt-3 text-sm text-[var(--dim)]">
+            <p className="flex min-h-5 items-center gap-2 pt-3 text-sm leading-5 text-[var(--dim)]">
               {props.loading && <Spinner label="分析生成中" />}
               {props.loading
                 ? "这是上一版分析，正在按精简版重新生成…"
@@ -4944,7 +5101,7 @@ function VerdictCard(props: {
       ) : props.loading ? (
         <p
           role="status"
-          className="flex items-center gap-2 pt-3 text-sm leading-relaxed text-[var(--dim)]"
+          className="flex min-h-[4.5rem] items-start gap-2 pt-3 text-sm leading-relaxed text-[var(--dim)]"
         >
           <Spinner label="分析生成中" />
           Muse 分析生成中：精简版六模块（战略、业务、财务、护城河、风险、估值），通常需要几分钟…
@@ -5034,17 +5191,29 @@ function AnalysisSection(props: {
   );
   return (
     <section className="mt-6 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
-      <div className="flex items-baseline justify-between gap-3">
-        <h2 className="text-lg font-semibold">Muse 分析</h2>
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="shrink-0 text-lg font-semibold">Muse 分析</h2>
+        {/* Loading status in the header row, not a paragraph above the
+            analysis: inserting/removing it shoved the whole text. */}
+        <span
+          role="status"
+          className="min-w-0 flex-1 truncate text-right text-xs text-[var(--dim)]"
+        >
+          {props.loading
+            ? a
+              ? "正在重新分析，下方先显示上一版…"
+              : "生成中，通常需要几分钟…"
+            : ""}
+        </span>
         <button
           type="button"
           aria-label="重新生成分析"
           disabled={props.loading}
           onClick={props.onRefresh}
-          className="shrink-0 text-sm text-[var(--dim)] underline underline-offset-4 disabled:opacity-60"
+          className="inline-flex w-20 shrink-0 items-center justify-end whitespace-nowrap text-sm text-[var(--dim)] underline underline-offset-4 disabled:opacity-60"
         >
           {props.loading ? (
-            <span className="flex items-center gap-1.5">
+            <span className="flex items-center gap-1.5 whitespace-nowrap">
               <Spinner label="分析生成中" /> 分析中…
             </span>
           ) : (
@@ -5055,19 +5224,10 @@ function AnalysisSection(props: {
       {props.loading && !a && (
         <p
           role="status"
-          className="flex items-center gap-2 pt-3 text-sm leading-relaxed text-[var(--dim)]"
+          className="flex min-h-[7rem] items-start gap-2 pt-3 text-sm leading-relaxed text-[var(--dim)]"
         >
           <Spinner label="分析生成中" />
           Muse 正在生成精简版六模块分析，并核对板块同行、股东户数和营收构成，通常需要几分钟…
-        </p>
-      )}
-      {props.loading && a && (
-        <p
-          role="status"
-          className="flex items-center gap-2 pt-3 text-sm text-[var(--dim)]"
-        >
-          <Spinner label="分析生成中" />
-          正在重新分析，下方先显示上一版…
         </p>
       )}
       {props.error && !a && (
@@ -5268,12 +5428,17 @@ function SectionError({ title, error }: { title: string; error: string }) {
   );
 }
 
-function Metric(props: { label: string; value: string; big?: boolean }) {
+function Metric(props: {
+  label: string;
+  value: string;
+  big?: boolean;
+  className?: string;
+}) {
   return (
-    <div>
-      <dt className="text-xs text-[var(--dim)]">{props.label}</dt>
+    <div className={props.className}>
+      <dt className="truncate text-xs text-[var(--dim)]">{props.label}</dt>
       <dd
-        className={`num pt-1 font-semibold ${props.big ? "text-2xl" : "text-base"}`}
+        className={`num truncate whitespace-nowrap pt-1 font-semibold tracking-tight ${props.big ? "text-2xl" : "text-[15px] leading-6"}`}
       >
         {props.value}
       </dd>
@@ -5328,18 +5493,20 @@ function PriceChart({ bars }: { bars: Bar[] }) {
 
   return (
     <div>
-      <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 pb-2">
-        <span className="text-sm text-[var(--dim)]">
+      <div className="flex min-h-12 flex-wrap items-baseline gap-x-4 gap-y-1 pb-2 sm:min-h-6">
+        <span className="num whitespace-nowrap text-sm text-[var(--dim)]">
           {fmtDate(new Date(shown.dateMs).toISOString())} 收盘
         </span>
-        <span className="num text-xl font-semibold">{fmtPrice(shown.close)}</span>
-        <span className="text-sm text-[var(--dim)]">
+        <span className="num inline-block min-w-[4.5rem] whitespace-nowrap text-xl font-semibold">
+          {fmtPrice(shown.close)}
+        </span>
+        <span className="whitespace-nowrap text-sm text-[var(--dim)]">
           近一年{" "}
           <span className="num font-medium" style={{ color }}>
             {fmtPct(periodPct)}
           </span>
         </span>
-        <span className="num text-sm text-[var(--dim)]">
+        <span className="num whitespace-nowrap text-sm text-[var(--dim)]">
           高 {fmtPrice(max)} · 低 {fmtPrice(min)}
         </span>
       </div>
@@ -5551,16 +5718,16 @@ function fmtRatio(value: number | null | undefined): string {
 
 function fmtVolume(value: number | null | undefined): string {
   if (value === null || value === undefined) return "--";
-  if (Math.abs(value) >= 1e8) return `${(value / 1e8).toFixed(2)} 亿股`;
-  if (Math.abs(value) >= 1e4) return `${(value / 1e4).toFixed(2)} 万股`;
-  return `${value} 股`;
+  if (Math.abs(value) >= 1e8) return `${(value / 1e8).toFixed(2)}亿股`;
+  if (Math.abs(value) >= 1e4) return `${(value / 1e4).toFixed(2)}万股`;
+  return `${value}股`;
 }
 
 function fmtTurnover(value: number | null | undefined): string {
   if (value === null || value === undefined) return "--";
-  if (Math.abs(value) >= 1e8) return `${(value / 1e8).toFixed(2)} 亿元`;
-  if (Math.abs(value) >= 1e4) return `${(value / 1e4).toFixed(2)} 万元`;
-  return `${value.toFixed(2)} 元`;
+  if (Math.abs(value) >= 1e8) return `${(value / 1e8).toFixed(2)}亿元`;
+  if (Math.abs(value) >= 1e4) return `${(value / 1e4).toFixed(2)}万元`;
+  return `${value.toFixed(2)}元`;
 }
 
 function fmtIndicator(value: string | null, unit: string): string {
