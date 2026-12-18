@@ -2003,7 +2003,7 @@ export const Actions = {
 
   getSectorBoards: defineAction({
     description:
-      "Returns the sector board shown below the pre-market briefing: A股热门板块涨跌 from 同花顺 concept/industry index daily bars, and 美股板块涨跌 from Yahoo Finance sector/theme ETF proxies, each group labeled with its mode (intraday = today's session, 盘中·今日； close = last completed session, 上一交易日 / 隔夜）, trade date and source. Freshness is judged per market (A股 9:30-15:00 Asia/Shanghai, 美股 9:30-16:00 America/New_York, weekdays): during a market's session its group shows today's intraday moves with a 5-minute cache (A股 lunch reuses the morning snapshot); outside the session, once the cached group is the latest completed close it is served from cache with no new fetch — through the evening, weekend and next pre-open — until that market next opens or a newer close exists, and it is left out of fetch jobs the other market triggers (US intraday refreshes never spend 同花顺 quota on the closed A股 board). Only a market that needs it, or whose cached group is unusable, starts a background fetch job to poll with getJob, returning the stale snapshot meanwhile when one exists. force=true always refetches both.",
+      "Returns the sector board shown below the pre-market briefing: A股热门板块涨跌 from 同花顺 concept/industry index daily bars, and 美股板块涨跌 from Yahoo Finance sector/theme ETF proxies, each group labeled with its mode (intraday = today's session, 盘中·今日； close = last completed session, 上一交易日 / 隔夜）, trade date and source. Freshness is judged per market (A股 9:30-15:00 Asia/Shanghai, 美股 9:30-16:00 America/New_York, weekdays): during a market's session its group shows today's intraday moves with a 5-minute cache (A股 lunch reuses the morning snapshot); outside the session, once the cached group is the latest completed close it is served from cache with no new fetch — through the evening, weekend and next pre-open — until that market next opens or a newer close exists, and it is left out of fetch jobs the other market triggers (US intraday refreshes never spend 同花顺 quota on the closed A股 board). Only a market that needs it, or whose cached group is unusable, starts a background fetch job to poll with getJob, returning the stale snapshot meanwhile when one exists. force=true (the 刷新 button) refetches markets that are stale or still intraday, but a settled latest close is served from cache even on force: its numbers cannot change, and the fetch job plus its landing only flashed the page （热门板块刷新还是有问题， 2026-12-18 pass 6, same fix as the holdings 刷新行情 button).",
     request: z.object({ force: z.boolean().default(false) }),
     response: z.object({
       status: jobStatus,
@@ -2029,11 +2029,19 @@ export const Actions = {
         : null;
       // Per-market needs: only stale markets join the fetch job, so a
       // settled close is never refetched just because the other market
-      // is intraday. No cache yet, or a manual force, fetches both.
+      // is intraday. A manual force adds markets still intraday (their
+      // numbers can have moved inside the 5-minute cache) but never a
+      // settled latest close — refetching it returns identical numbers
+      // after a ~minute job whose landing repainted the whole section
+      // （热门板块刷新还是有问题， pass 6). No cache yet fetches both.
       const needs =
-        hit && board && !args.force
+        hit && board
           ? sectorFetchNeeds(board, hit.fetchedAt, new Date())
           : { aShare: true, us: true };
+      if (args.force && board) {
+        if (board.aShare.mode === "intraday") needs.aShare = true;
+        if (board.us.mode === "intraday") needs.us = true;
+      }
       if (!needs.aShare && !needs.us) {
         return { status: "done" as const, jobId: null, board, error: null };
       }

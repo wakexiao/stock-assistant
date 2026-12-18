@@ -292,6 +292,53 @@ function shareHomeData(oldData: unknown, newData: unknown): unknown {
   return oldHome;
 }
 
+// Sector-board structural sharing (2026-12-18 pass 6, 热门板块刷新
+// 还是有问题）: every fetch landing stamps fresh fetchedAt/attemptedAt
+// times, so the default deep-equal sharing handed the section a brand
+// new board object even when every tile number was identical — the
+// whole section re-rendered and the phone repainted it as a flash,
+// the same mechanism pass 5 removed from the holdings list. Here a
+// group whose visible content (mode, trade date, source, error, tile
+// numbers) is unchanged keeps its previous object identity, stamps
+// included, so SectorGroup's memo skips it entirely; only a group
+// whose numbers actually moved gets a new identity, and inside it
+// only the moved tiles repaint. Status/jobId changes still flow
+// through (the wrapper is new) so job polling starts and stops.
+type SectorBoardsData = ApiResponse<typeof api, "getSectorBoards">;
+
+function sectorGroupFingerprint(group: SectorGroupData): string {
+  return JSON.stringify({ ...group, fetchedAt: null, attemptedAt: null });
+}
+
+function shareSectorData(oldData: unknown, newData: unknown): unknown {
+  const oldBoards = oldData as SectorBoardsData | undefined;
+  const newBoards = newData as SectorBoardsData;
+  if (!oldBoards || !oldBoards.board || !newBoards.board) return newBoards;
+  const aShare =
+    sectorGroupFingerprint(oldBoards.board.aShare) ===
+    sectorGroupFingerprint(newBoards.board.aShare)
+      ? oldBoards.board.aShare
+      : newBoards.board.aShare;
+  const us =
+    sectorGroupFingerprint(oldBoards.board.us) ===
+    sectorGroupFingerprint(newBoards.board.us)
+      ? oldBoards.board.us
+      : newBoards.board.us;
+  const board =
+    aShare === oldBoards.board.aShare && us === oldBoards.board.us
+      ? oldBoards.board
+      : { ...newBoards.board, aShare, us };
+  if (
+    board === oldBoards.board &&
+    newBoards.status === oldBoards.status &&
+    newBoards.jobId === oldBoards.jobId &&
+    newBoards.error === oldBoards.error
+  ) {
+    return oldBoards;
+  }
+  return { ...newBoards, board };
+}
+
 function requestRealtimeRefetch(): Promise<void> {
   return realtimeRefetch?.() ?? Promise.resolve();
 }
@@ -2650,7 +2697,7 @@ export function App() {
         <footer className="pt-10 text-xs leading-relaxed text-[var(--dim)]">
           列表与详情头部价格为新浪实时行情（盘中每 4 秒刷新，接口异常时回退同花顺缓存），分析、估值与财务数据由同花顺金融数据 API 提供，美股板块为 Yahoo Finance
           主题/板块 ETF 代理行情，行情可能有延迟。页面内容仅供参考，不构成投资建议。
-          <span className="num block pt-1">版本标记 1218-防闪5</span>
+          <span className="num block pt-1">版本标记 1218-防闪6</span>
         </footer>
       </main>
     </div>
@@ -3622,6 +3669,11 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
     // structural sharing an identical refetch keeps the data identity,
     // so it now renders nothing at all.
     notifyOnChangeProps: ["data", "error", "isLoading"],
+    // Pass 6: a landing whose tile numbers did not move keeps the
+    // previous board identity (fresh fetchedAt stamps alone used to
+    // re-render the whole section — the remaining 热门板块刷新 flash
+    // after the holdings list was fixed).
+    structuralSharing: shareSectorData,
     placeholderData: (previous) => previous,
     // While either market is intraday, re-check every 5 minutes so an
     // open page keeps showing today's moves (the server only starts a
@@ -3668,7 +3720,11 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
       setJobError(data.error ?? "板块数据更新失败，请稍后再试。");
     } else {
       setJobError(null);
-      queryClient.invalidateQueries({ queryKey: ["sector-boards"] });
+      // No local invalidation: saveSectorBoards already broadcasts
+      // ["sector-boards"] when the new board lands. Invalidating here
+      // too refetched and re-rendered the section a second time —
+      // the double-invalidation pass 5 removed from the price job
+      // （热门板块刷新还是有问题， pass 6).
     }
   }, [job.data, queryClient]);
   const refresh = useMutation({
@@ -3680,7 +3736,11 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
       } else if (data.status === "failed") {
         setJobError(data.error ?? "板块数据更新失败，请稍后再试。");
       } else {
-        queryClient.invalidateQueries({ queryKey: ["sector-boards"] });
+        // Settled close served from cache (no job started): write the
+        // response straight into the query instead of invalidating
+        // and refetching. Structural sharing keeps the previous
+        // board identity, so the tap renders nothing at all.
+        queryClient.setQueryData(["sector-boards"], data);
       }
     },
     onError: (error) =>
@@ -3890,11 +3950,11 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
               Shown for the whole first fetch, not just the initial
               query: the job-pending minutes used to render a short
               text block that the full grid then replaced. */}
-          <p className="mt-2 flex h-5 items-center gap-2 overflow-hidden text-sm leading-5 text-[var(--dim)]">
+          <p className="mt-1 flex h-4 items-center gap-2 overflow-hidden text-[13px] leading-4 text-[var(--dim)]">
             <Spinner label="加载中" />
             <span className="truncate">正在加载 A股热门板块与美股板块涨跌…</span>
           </p>
-          <div className="pt-5">
+          <div className="pt-2">
             <div className="flex h-6 items-center justify-between gap-3">
               <h3 className="text-base font-semibold">
                 {market === "a" ? "A股热门板块" : "美股板块"}
@@ -3937,7 +3997,7 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
           <p
             role={statusError ? "alert" : "status"}
             title={statusError ?? undefined}
-            className="mt-2 flex h-5 items-center gap-2 overflow-hidden text-sm leading-5"
+            className="mt-1 flex h-4 items-center gap-2 overflow-hidden text-[13px] leading-4"
             style={{ color: statusError ? "var(--up)" : "var(--dim)" }}
           >
             <span className="truncate">
@@ -4028,7 +4088,7 @@ const SectorGroup = memo(function SectorGroup(props: {
       : null;
   return (
     <div
-      className={props.hidden ? "hidden" : "pt-5"}
+      className={props.hidden ? "hidden" : "pt-2"}
       aria-hidden={props.hidden || undefined}
     >
       <div className="flex h-6 items-center justify-between gap-3">
