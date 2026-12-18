@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -22,26 +22,146 @@ type TabKey = "holdings" | "recent" | number;
 // 新浪实时行情 overlay for list prices and the detail header price
 // (2026-12-17). Quotes are fetched in one batch for every listed stock
 // and polled every 4s during trading hours; when Sina is unreachable
-// the map is empty and rows fall back to the cached 同花顺 price.
-// Analysis/valuation/technicals/detail content stay on 同花顺.
+// rows fall back to the cached 同花顺 price. Analysis/valuation/
+// technicals/detail content stay on 同花顺.
+//
+// The quotes live in a tiny external store, NOT in App state
+// (2026-12-18 fix for "每次列表数据刷新页面都会闪一下"): when the poll
+// result was App state, every 4s poll re-rendered the whole page three
+// times (new quotes, flash on, flash off) and the phone webview
+// repainted everything — a visible full-page flash. Now each price
+// cell subscribes to its own stock's entry and re-renders only when
+// that stock's price actually moved; unchanged rows, the list, the
+// briefing and the sector board are never touched by a poll, and the
+// scroll position cannot move. A single failed/empty poll keeps the
+// last good quotes instead of flipping every row back to the 同花顺
+// price (that source flip was another whole-list flash); only a
+// sustained outage falls back, and meanwhile the source label keeps
+// showing the last quote time, so staleness stays visible.
 type RealtimeQuote =
   ApiResponse<typeof api, "getRealtimeQuotes">["quotes"][number];
 
-interface RealtimeState {
-  quotes: Map<string, RealtimeQuote>;
-  // Direction of the latest price move per stock, for the brief
-  // red/green flash; cleared shortly after each poll.
-  flash: Map<string, "up" | "down">;
-  // "新浪实时 · 15:35:45" when quotes are live, null when falling back
-  // to 同花顺 (callers then label the 同花顺 update time instead).
-  sourceLabel: string | null;
+interface RealtimeEntry {
+  quote: RealtimeQuote | null;
+  // Direction of the latest price move, for the brief red/green tint
+  // on the price digits only; cleared shortly after each poll.
+  flash: "up" | "down" | null;
 }
 
-const NO_REALTIME: RealtimeState = {
-  quotes: new Map(),
-  flash: new Map(),
-  sourceLabel: null,
-};
+const EMPTY_REALTIME_ENTRY: RealtimeEntry = { quote: null, flash: null };
+
+const realtimeEntries = new Map<string, RealtimeEntry>();
+// "新浪实时 · 15:35:45" when quotes are live, null when falling back
+// to 同花顺 (callers then label the 同花顺 update time instead).
+let realtimeSourceLabel: string | null = null;
+const realtimeListeners = new Set<() => void>();
+let realtimeFlashTimer: number | undefined;
+let realtimeRefetch: (() => void) | null = null;
+// Consecutive empty polls. One transient failure keeps the last good
+// quotes (no whole-list source flip); a sustained outage still falls
+// back to 同花顺 as before.
+let realtimeEmptyPolls = 0;
+const REALTIME_FALLBACK_AFTER_EMPTY_POLLS = 3;
+
+function subscribeRealtime(listener: () => void): () => void {
+  realtimeListeners.add(listener);
+  return () => {
+    realtimeListeners.delete(listener);
+  };
+}
+
+function notifyRealtime(): void {
+  for (const listener of realtimeListeners) listener();
+}
+
+function applyRealtimeQuotes(quotes: RealtimeQuote[]): void {
+  // Empty = Sina unreachable this poll. Keep the last good quotes
+  // through a transient failure (see above); after several empty
+  // polls in a row, clear them so rows fall back to 同花顺.
+  if (quotes.length === 0) {
+    realtimeEmptyPolls += 1;
+    if (
+      realtimeEmptyPolls >= REALTIME_FALLBACK_AFTER_EMPTY_POLLS &&
+      realtimeEntries.size > 0
+    ) {
+      realtimeEntries.clear();
+      realtimeSourceLabel = null;
+      notifyRealtime();
+    }
+    return;
+  }
+  realtimeEmptyPolls = 0;
+  let changed = false;
+  const flashed: string[] = [];
+  for (const quote of quotes) {
+    const prev = realtimeEntries.get(quote.thscode);
+    if (
+      prev?.quote &&
+      prev.quote.price === quote.price &&
+      prev.quote.changePct === quote.changePct &&
+      prev.quote.prevClose === quote.prevClose
+    ) {
+      // Price did not move: keep the entry object identity so this
+      // row's cell does not re-render at all.
+      continue;
+    }
+    const flash =
+      prev?.quote && quote.price !== prev.quote.price
+        ? quote.price > prev.quote.price
+          ? "up"
+          : "down"
+        : null;
+    realtimeEntries.set(quote.thscode, { quote, flash });
+    changed = true;
+    if (flash) flashed.push(quote.thscode);
+  }
+  const latest = quotes.reduce((a, b) =>
+    `${b.date} ${b.time}` > `${a.date} ${a.time}` ? b : a,
+  );
+  const label =
+    latest.date === todayShanghai(new Date())
+      ? `新浪实时 · ${latest.time}`
+      : `新浪行情 · ${latest.date.slice(5).replace("-", "月")}日 ${latest.time}`;
+  if (label !== realtimeSourceLabel) {
+    realtimeSourceLabel = label;
+    changed = true;
+  }
+  if (changed) notifyRealtime();
+  if (flashed.length > 0) {
+    window.clearTimeout(realtimeFlashTimer);
+    realtimeFlashTimer = window.setTimeout(() => {
+      let cleared = false;
+      for (const code of flashed) {
+        const entry = realtimeEntries.get(code);
+        if (entry?.flash) {
+          realtimeEntries.set(code, { quote: entry.quote, flash: null });
+          cleared = true;
+        }
+      }
+      if (cleared) notifyRealtime();
+    }, 600);
+  }
+}
+
+function useRealtimeEntry(thscode: string): RealtimeEntry {
+  return useSyncExternalStore(
+    subscribeRealtime,
+    () => realtimeEntries.get(thscode) ?? EMPTY_REALTIME_ENTRY,
+    () => EMPTY_REALTIME_ENTRY,
+  );
+}
+
+function useRealtimeSourceLabel(): string | null {
+  return useSyncExternalStore(
+    subscribeRealtime,
+    () => realtimeSourceLabel,
+    () => null,
+  );
+}
+
+function requestRealtimeRefetch(): void {
+  realtimeRefetch?.();
+}
 
 // A-share trading hours, Asia/Shanghai: Mon-Fri 9:30-11:30, 13:00-15:00.
 // Holidays are not known client-side; on a holiday the quotes simply
@@ -75,40 +195,99 @@ function todayShanghai(now: Date): string {
 }
 
 // Price + change% cell shared by holdings / watchlist / recent rows.
-// Prefers the Sina quote, falls back to the cached 同花顺 price, and
-// flashes red/green briefly when the polled price moves.
-function LivePrice(props: {
+// Prefers the Sina quote, falls back to the cached 同花顺 price. It
+// subscribes to its own stock's realtime entry, so a poll re-renders
+// only the cells whose price moved. The cell has a fixed width and
+// tabular digits, so a price gaining/losing a digit never shifts the
+// row layout; the move tint is a pale wash behind the price digits
+// only, never the whole row.
+const LivePrice = memo(function LivePrice(props: {
   stock: HomeStock;
-  realtime: RealtimeState;
   pctClassName?: string;
 }) {
-  const quote = props.realtime.quotes.get(props.stock.thscode);
+  const { quote, flash } = useRealtimeEntry(props.stock.thscode);
   const price = quote?.price ?? props.stock.favLastPrice;
   const changePct = quote?.changePct ?? props.stock.favChangePct;
-  const flash = props.realtime.flash.get(props.stock.thscode);
   return (
-    <span className="shrink-0 text-right">
+    <span className="w-[4.75rem] shrink-0 text-right">
       <span
-        className="num -mx-1 block rounded px-1 text-base font-semibold transition-colors duration-700 motion-reduce:transition-none"
+        className="num -mx-1 block whitespace-nowrap rounded px-1 text-base font-semibold leading-6 transition-colors duration-300 motion-reduce:transition-none"
         style={{
           backgroundColor:
             flash === "up"
-              ? "var(--tier-over-bg)"
+              ? "var(--flash-up-bg)"
               : flash === "down"
-                ? "var(--tier-low-bg)"
+                ? "var(--flash-down-bg)"
                 : "transparent",
         }}
       >
         {fmtPrice(price)}
       </span>
       <span
-        className={props.pctClassName ?? "num block text-xs opacity-70"}
+        className={
+          props.pctClassName ??
+          "num block whitespace-nowrap text-xs leading-4 opacity-70"
+        }
         style={{ color: changeColor(changePct) }}
       >
         {fmtPct(changePct)}
       </span>
     </span>
   );
+});
+
+// "价格：新浪实时 · 09:44:21（盘中每 4 秒自动刷新）…" source note under
+// a list. Only this text node updates when the quote time ticks; the
+// time is tabular + nowrap so it cannot jitter the paragraph layout.
+function PriceSourceText(props: {
+  fallback: string;
+  valuationNote?: boolean;
+}) {
+  const sourceLabel = useRealtimeSourceLabel();
+  if (!sourceLabel) return <>{props.fallback}</>;
+  return (
+    <>
+      价格：<span className="num whitespace-nowrap">{sourceLabel}</span>
+      （盘中每 4 秒自动刷新）
+      {props.valuationNote ? "，估值与分析由同花顺提供" : ""}
+    </>
+  );
+}
+
+// Headless poller: owns the 4s realtime query so its result never
+// re-renders App or the list — it only writes into the realtime store
+// above, and subscribed price cells update in place. Outside trading
+// hours a single fetch on open shows the latest close; no polling.
+function RealtimePoller(props: { codes: string[] }) {
+  const [trading, setTrading] = useState(() => isTradingTime(new Date()));
+  useEffect(() => {
+    const timer = window.setInterval(
+      () => setTrading(isTradingTime(new Date())),
+      20 * 1000,
+    );
+    return () => window.clearInterval(timer);
+  }, []);
+  const query = useQuery({
+    queryKey: ["realtime", props.codes.join(",")],
+    queryFn: () => api.getRealtimeQuotes({ thscodes: props.codes }),
+    enabled: props.codes.length > 0,
+    refetchInterval: trading ? 4000 : false,
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 0,
+  });
+  useEffect(() => {
+    if (query.data) applyRealtimeQuotes(query.data.quotes);
+  }, [query.data]);
+  useEffect(() => {
+    realtimeRefetch = () => {
+      void query.refetch();
+    };
+    return () => {
+      realtimeRefetch = null;
+    };
+  });
+  return null;
 }
 
 interface StockRef {
@@ -513,13 +692,17 @@ function SwipeDeleteRow(props: {
         {confirming ? "确认移出" : "删除"}
       </button>
       <div
-        className={`relative z-10 flex touch-pan-y select-none items-center gap-1 bg-[var(--surface)] pr-2 will-change-transform ${
+        className={`relative z-10 flex touch-pan-y select-none items-center gap-1 bg-[var(--surface)] pr-2 ${
           dragOffset === null
             ? "transition-transform duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
             : "transition-none"
         }`}
         style={{
           transform: `translateX(${offset}px)`,
+          // Composited layer only while actually dragging: a permanent
+          // will-change on every row made the webview repaint all rows
+          // on each realtime poll (part of the page-flash report).
+          willChange: dragOffset === null ? undefined : "transform",
           WebkitTouchCallout: "none",
         }}
         onPointerDown={(event: PointerEvent<HTMLDivElement>) => {
@@ -737,13 +920,10 @@ export function App() {
     staleTime: 60 * 1000,
   });
 
-  // 新浪实时行情： one batched quote request for every stock on screen
-  // (holdings + watchlist groups + recent + the open detail), polled
-  // every 4s while the A-share market is open. Outside trading hours a
-  // single fetch on open shows the latest close; no polling. Only the
-  // price numbers update — home data, scroll and swipe state are
-  // untouched. Any failure leaves quotes empty and rows show the
-  // cached 同花顺 price instead.
+  // 新浪实时行情 codes: every stock on screen (holdings + watchlist
+  // groups + recent + the open detail). The query itself lives in the
+  // headless RealtimePoller so a poll never re-renders App or the list;
+  // only price cells whose stock moved update, in place.
   const realtimeCodes = useMemo(() => {
     const codes = new Set<string>();
     for (const s of home.data?.holdings ?? []) codes.add(s.thscode);
@@ -753,57 +933,6 @@ export function App() {
     if (selected) codes.add(selected.thscode);
     return [...codes];
   }, [home.data, selected]);
-  const [trading, setTrading] = useState(() => isTradingTime(new Date()));
-  useEffect(() => {
-    const timer = window.setInterval(
-      () => setTrading(isTradingTime(new Date())),
-      20 * 1000,
-    );
-    return () => window.clearInterval(timer);
-  }, []);
-  const realtimeQuery = useQuery({
-    queryKey: ["realtime", realtimeCodes.join(",")],
-    queryFn: () => api.getRealtimeQuotes({ thscodes: realtimeCodes }),
-    enabled: realtimeCodes.length > 0,
-    refetchInterval: trading ? 4000 : false,
-    retry: false,
-    staleTime: 0,
-  });
-  // Flash direction per stock, from comparing each poll with the last.
-  const [flash, setFlash] = useState<Map<string, "up" | "down">>(new Map());
-  const prevPricesRef = useRef(new Map<string, number>());
-  useEffect(() => {
-    const quotes = realtimeQuery.data?.quotes;
-    if (!quotes) return;
-    const nextFlash = new Map<string, "up" | "down">();
-    for (const quote of quotes) {
-      const prev = prevPricesRef.current.get(quote.thscode);
-      if (prev !== undefined && quote.price !== prev) {
-        nextFlash.set(quote.thscode, quote.price > prev ? "up" : "down");
-      }
-      prevPricesRef.current.set(quote.thscode, quote.price);
-    }
-    if (nextFlash.size === 0) return;
-    setFlash(nextFlash);
-    const timer = window.setTimeout(() => setFlash(new Map()), 900);
-    return () => window.clearTimeout(timer);
-  }, [realtimeQuery.data]);
-  const realtime: RealtimeState = useMemo(() => {
-    const quotes = realtimeQuery.data?.quotes ?? [];
-    if (quotes.length === 0) return NO_REALTIME;
-    const latest = quotes.reduce((a, b) =>
-      `${b.date} ${b.time}` > `${a.date} ${a.time}` ? b : a,
-    );
-    const sourceLabel =
-      latest.date === todayShanghai(new Date())
-        ? `新浪实时 · ${latest.time}`
-        : `新浪行情 · ${latest.date.slice(5).replace("-", "月")}日 ${latest.time}`;
-    return {
-      quotes: new Map(quotes.map((q) => [q.thscode, q])),
-      flash,
-      sourceLabel,
-    };
-  }, [realtimeQuery.data, flash]);
 
   // Persist the current position so a refresh/remount lands back here,
   // not on the holdings tab. Temporary optimistic group ids (negative)
@@ -1677,6 +1806,7 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
+      <RealtimePoller codes={realtimeCodes} />
       {selected ? (
         <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--bg)] pt-safe">
           <div className="mx-auto flex w-full max-w-3xl items-center justify-between gap-3 px-4 pb-3 pt-3">
@@ -2029,7 +2159,6 @@ export function App() {
               startAnalysis.mutate({ ref: selected, force: true })
             }
             onRefresh={() => startDetail.mutate({ ref: selected, force: true })}
-            realtime={realtime}
           />
         ) : effectiveTab === "holdings" ? (
           <>
@@ -2040,11 +2169,10 @@ export function App() {
             </section>
             <HoldingsSection
               holdings={home.data?.holdings ?? []}
-              realtime={realtime}
-              refreshing={refreshPrices.isPending || pendingPriceJob !== null}
+                refreshing={refreshPrices.isPending || pendingPriceJob !== null}
               onRefresh={() => {
                 refreshPrices.mutate(true);
-                void realtimeQuery.refetch();
+                requestRealtimeRefetch();
               }}
               onOpen={openStock}
               onRemove={(stock) => toggleHolding.mutate(toRef(stock))}
@@ -2065,7 +2193,6 @@ export function App() {
             emptyText="查过的股票会出现在这里，点一下直接打开。"
             stocks={home.data?.recent ?? []}
             showPrice
-            realtime={realtime}
             onOpen={openStock}
             onPickGroup={(stock) => setPickerFor(toRef(stock))}
             extra={
@@ -2086,11 +2213,10 @@ export function App() {
           <GroupPanel
             key={activeGroup.id}
             group={activeGroup}
-            realtime={realtime}
             refreshing={refreshPrices.isPending || pendingPriceJob !== null}
             onRefresh={() => {
               refreshPrices.mutate(true);
-              void realtimeQuery.refetch();
+              requestRealtimeRefetch();
             }}
             onOpen={openStock}
             onRemoveMember={(stock) =>
@@ -2326,7 +2452,6 @@ function GroupPicker(props: {
 
 function GroupPanel(props: {
   group: WatchlistGroup;
-  realtime: RealtimeState;
   refreshing: boolean;
   onRefresh: () => void;
   onOpen: (ref: StockRef) => void;
@@ -2539,7 +2664,7 @@ function GroupPanel(props: {
                       {stock.assetType === "fund-etf" ? " · ETF" : ""}
                     </span>
                   </span>
-                  <LivePrice stock={stock} realtime={props.realtime} />
+                  <LivePrice stock={stock} />
                 </TapButton>
                 {sorting && (
                   <span className="flex shrink-0 gap-1">
@@ -2566,9 +2691,10 @@ function GroupPanel(props: {
           </ul>
         )}
         <p className="pt-2 text-xs text-[var(--dim)]">
-          {props.realtime.sourceLabel
-            ? `价格：${props.realtime.sourceLabel}（盘中每 4 秒自动刷新），估值与分析由同花顺提供`
-            : `价格：同花顺${updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}`}
+          <PriceSourceText
+            valuationNote
+            fallback={`价格：同花顺${updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}`}
+          />
           。
           {sorting
             ? "点 ↑ ↓ 调整顺序，改完自动保存，排好点「完成排序」。"
@@ -2599,7 +2725,6 @@ function GroupPanel(props: {
 
 function HoldingsSection(props: {
   holdings: HomeStock[];
-  realtime: RealtimeState;
   refreshing: boolean;
   onRefresh: () => void;
   onOpen: (ref: StockRef) => void;
@@ -2675,16 +2800,17 @@ function HoldingsSection(props: {
                     {stock.assetType === "fund-etf" ? " · ETF" : ""}
                   </span>
                 </span>
-                <LivePrice stock={stock} realtime={props.realtime} />
+                <LivePrice stock={stock} />
               </TapButton>
             </SwipeDeleteRow>
           ))}
         </ul>
       )}
       <p className="pt-2 text-xs text-[var(--dim)]">
-        {props.realtime.sourceLabel
-          ? `价格：${props.realtime.sourceLabel}（盘中每 4 秒自动刷新），估值与分析由同花顺提供`
-          : `价格：同花顺${updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}`}
+        <PriceSourceText
+          valuationNote
+          fallback={`价格：同花顺${updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}`}
+        />
         。名称旁标签为估值档位（低估/合理/偏高/高估，带「初」为初步判断，有分析时以分析档位为准）；点任意一只看六模块分析（战略、业务、财务、护城河、风险、估值），搜索可添加新持仓，左滑一行可移出持仓。
       </p>
     </section>
@@ -3314,7 +3440,6 @@ function StockList(props: {
   emptyText: string;
   stocks: HomeStock[];
   showPrice: boolean;
-  realtime: RealtimeState;
   onOpen: (ref: StockRef) => void;
   onPickGroup: (stock: HomeStock) => void;
   extra?: ReactNode;
@@ -3351,7 +3476,6 @@ function StockList(props: {
                   {props.showPrice && (
                     <LivePrice
                       stock={stock}
-                      realtime={props.realtime}
                       pctClassName="num block text-sm"
                     />
                   )}
@@ -3373,9 +3497,7 @@ function StockList(props: {
       )}
       {props.showPrice && props.stocks.length > 0 && (
         <p className="pt-2 text-xs text-[var(--dim)]">
-          {props.realtime.sourceLabel
-            ? `价格：${props.realtime.sourceLabel}（盘中每 4 秒自动刷新）`
-            : "价格：同花顺"}
+          <PriceSourceText fallback="价格：同花顺" />
           。
         </p>
       )}
@@ -3412,6 +3534,55 @@ function loadDetailTab(thscode: string): DetailTab {
   return "overview";
 }
 
+// Detail header price row. Subscribes to this stock's realtime entry
+// itself, so the 4s poll updates only this row — never the whole
+// detail page. Header price follows 新浪实时行情 when available; the
+// overview snapshot card below stays on 同花顺.
+function DetailHeaderPrice(props: {
+  thscode: string;
+  snapPrice: number | null;
+  snapChange: number | null;
+  snapChangePct: number | null;
+  hasExtras: boolean;
+  children?: ReactNode;
+}) {
+  const { quote, flash } = useRealtimeEntry(props.thscode);
+  const sourceLabel = useRealtimeSourceLabel();
+  const price = quote?.price ?? props.snapPrice;
+  const change = quote ? quote.price - quote.prevClose : props.snapChange;
+  const changePct = quote?.changePct ?? props.snapChangePct;
+  if (price === null && !props.hasExtras) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 pt-3">
+      {price !== null && (
+        <span
+          className="num -mx-1 whitespace-nowrap rounded px-1 text-3xl font-bold leading-none transition-colors duration-300 motion-reduce:transition-none"
+          style={{
+            color: changeColor(changePct),
+            backgroundColor:
+              flash === "up"
+                ? "var(--flash-up-bg)"
+                : flash === "down"
+                  ? "var(--flash-down-bg)"
+                  : "transparent",
+          }}
+        >
+          {fmtPrice(price)}
+          <span className="pl-2 text-base font-medium">
+            {fmtSigned(change)} {fmtPct(changePct)}
+          </span>
+        </span>
+      )}
+      {quote && sourceLabel && (
+        <span className="num whitespace-nowrap text-xs text-[var(--dim)]">
+          {sourceLabel}
+        </span>
+      )}
+      {props.children}
+    </div>
+  );
+}
+
 function DetailView(props: {
   refStock: StockRef;
   detail: Detail | undefined;
@@ -3433,7 +3604,6 @@ function DetailView(props: {
   analysisError: string | null;
   onRefreshAnalysis: () => void;
   onRefresh: () => void;
-  realtime: RealtimeState;
 }) {
   const { refStock, detail } = props;
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -3453,16 +3623,6 @@ function DetailView(props: {
     }
   }
   const snap = detail?.snapshot.item ?? null;
-  // Header price follows 新浪实时行情 when available (polled in App);
-  // the overview snapshot card below stays on 同花顺.
-  const realtimeQuote = props.realtime.quotes.get(refStock.thscode);
-  const headerPrice = realtimeQuote?.price ?? snap?.lastPrice ?? null;
-  const headerChange = realtimeQuote
-    ? realtimeQuote.price - realtimeQuote.prevClose
-    : (snap?.priceChange ?? null);
-  const headerChangePct =
-    realtimeQuote?.changePct ?? snap?.priceChangeRatioPct ?? null;
-  const headerFlash = props.realtime.flash.get(refStock.thscode);
   const headerJudgment =
     detail && refStock.assetType !== "fund-etf"
       ? props.analysis
@@ -3532,46 +3692,29 @@ function DetailView(props: {
         </div>
       </div>
 
-      {(headerPrice !== null || headerJudgment) && (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 pt-3">
-          {headerPrice !== null && (
-            <span
-              className="num -mx-1 rounded px-1 text-3xl font-bold leading-none transition-colors duration-700 motion-reduce:transition-none"
-              style={{
-                color: changeColor(headerChangePct),
-                backgroundColor:
-                  headerFlash === "up"
-                    ? "var(--tier-over-bg)"
-                    : headerFlash === "down"
-                      ? "var(--tier-low-bg)"
-                      : "transparent",
-              }}
-            >
-              {fmtPrice(headerPrice)}
-              <span className="pl-2 text-base font-medium">
-                {fmtSigned(headerChange)} {fmtPct(headerChangePct)}
-              </span>
-            </span>
-          )}
-          {realtimeQuote && props.realtime.sourceLabel && (
-            <span className="text-xs text-[var(--dim)]">
-              {props.realtime.sourceLabel}
-            </span>
-          )}
-          {headerJudgment && <TierBadge tier={headerJudgment.tier} />}
-          {props.analysis?.hasRisk && props.analysis.risks.length > 0 && (
-            <button
-              type="button"
-              aria-label="查看风险分析"
-              onClick={() => switchDetailTab("analysis")}
-              className="rounded-full px-2.5 py-1 text-xs font-bold"
-              style={{ color: "var(--risk)", backgroundColor: "var(--risk-bg)" }}
-            >
-              有风险点
-            </button>
-          )}
-        </div>
-      )}
+      <DetailHeaderPrice
+        thscode={refStock.thscode}
+        snapPrice={snap?.lastPrice ?? null}
+        snapChange={snap?.priceChange ?? null}
+        snapChangePct={snap?.priceChangeRatioPct ?? null}
+        hasExtras={Boolean(
+          headerJudgment ||
+            (props.analysis?.hasRisk && props.analysis.risks.length > 0),
+        )}
+      >
+        {headerJudgment && <TierBadge tier={headerJudgment.tier} />}
+        {props.analysis?.hasRisk && props.analysis.risks.length > 0 && (
+          <button
+            type="button"
+            aria-label="查看风险分析"
+            onClick={() => switchDetailTab("analysis")}
+            className="rounded-full px-2.5 py-1 text-xs font-bold"
+            style={{ color: "var(--risk)", backgroundColor: "var(--risk-bg)" }}
+          >
+            有风险点
+          </button>
+        )}
+      </DetailHeaderPrice>
 
       {pickerOpen && (
         <GroupPicker
