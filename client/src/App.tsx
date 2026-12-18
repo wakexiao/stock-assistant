@@ -3099,6 +3099,16 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
     queryFn: () => api.getSectorBoards({ force: false }),
     staleTime: 60 * 1000,
     refetchOnWindowFocus: false,
+    // Re-render only when the board data itself changes. Without this,
+    // every refetch (the 5-minute intraday recheck, the server
+    // broadcast + local job-done invalidation pair) flipped
+    // fetchStatus idle→fetching→idle and re-rendered the whole
+    // section — all 18 emoji tiles — twice per cycle even when the
+    // returned board was byte-identical, which the phone webview
+    // repainted as a page flash （热门板块刷新导致页面刷新）. With
+    // structural sharing an identical refetch keeps the data identity,
+    // so it now renders nothing at all.
+    notifyOnChangeProps: ["data", "error", "isLoading"],
     // While either market is intraday, re-check every 5 minutes so an
     // open page keeps showing today's moves (the server only starts a
     // fetch job when its 5-minute intraday cache has expired).
@@ -3124,6 +3134,11 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
     queryFn: () => api.getJob({ jobId: pendingJob as number }),
     enabled: pendingJob !== null,
     refetchInterval: 3000,
+    // Same isolation as the boards query: the 3-second job poll must
+    // not re-render the section on every fetchStatus flip while a
+    // refresh runs (~a minute of whole-grid repaints). Only the
+    // job's data (pending → done/failed) matters here.
+    notifyOnChangeProps: ["data"],
   });
   useEffect(() => {
     const data = job.data;
@@ -3232,30 +3247,44 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
                 ? "今日收盘"
                 : "上交易日"
         }${statusGroup.tradeDate ? `·${fmtTradeDateShort(statusGroup.tradeDate)}` : ""}`;
-  const statusStyle =
-    statusKind === "intraday"
-      ? {
-          color: "var(--tier-low)",
-          backgroundColor: "var(--tier-low-bg)",
-          border: "1px solid var(--tier-low)",
-        }
-      : statusKind === "lunch"
+  // Stable object identity per status kind, so a section re-render
+  // never rewrites the badge's style attribute.
+  const statusStyle = useMemo<CSSProperties>(
+    () =>
+      statusKind === "intraday"
         ? {
-            color: "var(--tier-high)",
-            backgroundColor: "var(--tier-high-bg)",
-            border: "1px solid var(--tier-high)",
+            color: "var(--tier-low)",
+            backgroundColor: "var(--tier-low-bg)",
+            border: "1px solid var(--tier-low)",
           }
-        : statusKind === "closed-today"
+        : statusKind === "lunch"
           ? {
-              color: "var(--tier-fair)",
-              backgroundColor: "var(--tier-fair-bg)",
-              border: "1px solid var(--tier-fair)",
+              color: "var(--tier-high)",
+              backgroundColor: "var(--tier-high-bg)",
+              border: "1px solid var(--tier-high)",
             }
-          : {
-              color: "var(--dim)",
-              backgroundColor: "var(--surface-alt)",
-              border: "1px solid var(--border)",
-            };
+          : statusKind === "closed-today"
+            ? {
+                color: "var(--tier-fair)",
+                backgroundColor: "var(--tier-fair-bg)",
+                border: "1px solid var(--tier-fair)",
+              }
+            : {
+                color: "var(--dim)",
+                backgroundColor: "var(--surface-alt)",
+                border: "1px solid var(--border)",
+              },
+    [statusKind],
+  );
+  // The reserved status line carries errors only (job failure, or the
+  // visible group's own fetch error folded in here instead of an
+  // extra paragraph inside the group that grew the section height).
+  // While a refresh runs it stays empty: the only moving part is the
+  // small spinner inside the 刷新 button, tiles keep showing.
+  const visibleGroupError = board
+    ? (market === "a" ? board.aShare.error : board.us.error)
+    : null;
+  const statusError = updating ? null : (jobError ?? visibleGroupError);
   return (
     <section className="pt-8" aria-label="热门板块涨跌">
       {/* One non-wrapping row: title + status badge + 大A/美股 capsule +
@@ -3336,9 +3365,16 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
           </button>
         </div>
       </div>
-      {boards.isLoading && !board && (
+      {!board && (boards.isLoading || updating) && (
         <div role="status" aria-label="正在加载板块涨跌">
-          {/* Reserved status line, same as the loaded board below. */}
+          {/* Skeleton shaped exactly like the loaded board (status
+              line, group title, leader line, 18 tiles, source line,
+              footer reserve) so the board landing — first open, or
+              the first fetch job finishing — does not grow the
+              section and shove the page footer / scroll position.
+              Shown for the whole first fetch, not just the initial
+              query: the job-pending minutes used to render a short
+              text block that the full grid then replaced. */}
           <p className="mt-2 flex h-5 items-center gap-2 overflow-hidden text-sm leading-5 text-[var(--dim)]">
             <Spinner label="加载中" />
             <span className="truncate">正在加载 A股热门板块与美股板块涨跌…</span>
@@ -3358,8 +3394,9 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
                 />
               ))}
             </div>
-            <p className="mt-3 h-4 text-xs leading-4" />
+            <p className="mt-2 h-4 text-xs leading-4" />
           </div>
+          <p className="min-h-[3.75rem] pt-3 text-xs leading-4 sm:min-h-11" />
         </div>
       )}
       {boards.error && !board && (
@@ -3379,40 +3416,45 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
       )}
       {board && (
         <>
-          {/* Reserved status line: the 5-minute intraday recheck used
-              to insert/remove this paragraph, shoving all 18 tiles
-              down and back up every cycle （抖动）. Height is fixed;
-              only the text changes. */}
+          {/* Reserved status line, errors only: height is fixed, and
+              a refresh in flight puts nothing here — the tiles keep
+              showing and only the 刷新 button's spinner moves. */}
           <p
-            role={jobError && !updating ? "alert" : "status"}
+            role={statusError ? "alert" : "status"}
+            title={statusError ?? undefined}
             className="mt-2 flex h-5 items-center gap-2 overflow-hidden text-sm leading-5"
-            style={{ color: jobError && !updating ? "var(--up)" : "var(--dim)" }}
+            style={{ color: statusError ? "var(--up)" : "var(--dim)" }}
           >
-            {updating && <Spinner label="板块数据更新中" />}
             <span className="truncate">
-              {updating
-                ? "正在更新板块数据，下方先显示上次的数据…"
-                : jobError
+              {statusError
+                ? jobError
                   ? `更新失败：${jobError}下方是上次的数据。`
-                  : ""}
+                  : statusError
+                : ""}
             </span>
           </p>
-          {market === "a" ? (
-            <SectorGroup
-              title="A股热门板块"
-              dateLabel={aLabel}
-              group={board.aShare}
-              updatedAt={board.aShare.fetchedAt ?? board.fetchedAt}
-            />
-          ) : (
-            <SectorGroup
-              title="美股板块"
-              dateLabel={usLabel}
-              group={board.us}
-              updatedAt={board.us.fetchedAt ?? board.fetchedAt}
-            />
-          )}
-          <p className="min-h-11 pt-3 text-xs leading-4 text-[var(--dim)] sm:min-h-7">
+          {/* Both groups stay mounted; switching 大A/美股 only toggles
+              visibility. Unmounting one grid and mounting the other
+              replaced all 18 tile DOM nodes on every switch — a
+              full-grid repaint that read as a page refresh. */}
+          <SectorGroup
+            title="A股热门板块"
+            dateLabel={aLabel}
+            group={board.aShare}
+            updatedAt={board.aShare.fetchedAt ?? board.fetchedAt}
+            hidden={market !== "a"}
+          />
+          <SectorGroup
+            title="美股板块"
+            dateLabel={usLabel}
+            group={board.us}
+            updatedAt={board.us.fetchedAt ?? board.fetchedAt}
+            hidden={market !== "us"}
+          />
+          {/* Footer height reserved for the longer 美股 note (3 lines
+              on a phone, 2 at sm) so switching markets or a refresh
+              landing never grows/shrinks the section. */}
+          <p className="min-h-[3.75rem] pt-3 text-xs leading-4 text-[var(--dim)] sm:min-h-11">
             更新于{" "}
             {fmtDateTime(
               (market === "a" ? board.aShare.fetchedAt : board.us.fetchedAt) ??
@@ -3424,33 +3466,24 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
           </p>
         </>
       )}
-      {!board && !boards.isLoading && !boards.error && (
+      {/* Terminal no-board state only (first fetch failed / never
+          ran). While that fetch is in flight the skeleton above
+          holds the section's full height instead. */}
+      {!board && !boards.isLoading && !boards.error && !updating && (
         <div className="pt-3">
-          {updating ? (
-            <p
-              role="status"
-              className="flex items-center gap-2 text-sm text-[var(--dim)]"
-            >
-              <Spinner label="板块数据取数中" />
-              正在取 A股与美股热门板块涨跌（盘中取今日、非盘中取上一交易日/隔夜收盘），通常不到一分钟…
-            </p>
-          ) : (
-            <>
-              <p className="text-sm leading-relaxed text-[var(--dim)]">
-                {jobError
-                  ? `板块数据获取失败：${jobError}`
-                  : "还没有板块数据，点下方按钮取一次 A股热门板块与美股板块涨跌。"}
-              </p>
-              <button
-                type="button"
-                aria-label="获取板块涨跌数据"
-                onClick={() => refresh.mutate()}
-                className="mt-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-1 text-sm"
-              >
-                获取板块数据
-              </button>
-            </>
-          )}
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
+            {jobError
+              ? `板块数据获取失败：${jobError}`
+              : "还没有板块数据，点下方按钮取一次 A股热门板块与美股板块涨跌。"}
+          </p>
+          <button
+            type="button"
+            aria-label="获取板块涨跌数据"
+            onClick={() => refresh.mutate()}
+            className="mt-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-1 text-sm"
+          >
+            获取板块数据
+          </button>
         </div>
       )}
     </section>
@@ -3462,6 +3495,7 @@ const SectorGroup = memo(function SectorGroup(props: {
   dateLabel: string;
   group: SectorGroupData;
   updatedAt: string;
+  hidden: boolean;
 }) {
   const { group } = props;
   const intraday = group.mode === "intraday";
@@ -3478,7 +3512,10 @@ const SectorGroup = memo(function SectorGroup(props: {
       ? valid.reduce((a, b) => (b.changePct < a.changePct ? b : a))
       : null;
   return (
-    <div className="pt-5">
+    <div
+      className={props.hidden ? "hidden" : "pt-5"}
+      aria-hidden={props.hidden || undefined}
+    >
       <div className="flex h-6 items-center justify-between gap-3">
         <h3 className="text-base font-semibold">{props.title}</h3>
         <span className="num whitespace-nowrap text-sm text-[var(--dim)]">
@@ -3505,58 +3542,77 @@ const SectorGroup = memo(function SectorGroup(props: {
       ) : (
         <p className="mt-1 h-5 text-sm leading-5" />
       )}
-      {group.error && (
-        <p
-          role="alert"
-          className="pt-2 text-sm leading-relaxed text-[var(--up)]"
-        >
-          {group.error}
-        </p>
-      )}
-      {valid.length > 0 && (
-        <ul className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
-          {group.items.map((item) => (
-            <li
-              key={item.code}
-              title={`${item.indexName} ${item.code}`}
-              className="h-[58px] rounded-xl border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-2.5 sm:px-3"
-            >
-              <span className="flex items-center justify-between gap-2">
-                <span className="flex min-w-0 items-center gap-1">
-                  <span aria-hidden="true" className="shrink-0">
-                    {item.icon}
-                  </span>
-                  <span className="truncate text-[13px] font-medium leading-5 sm:text-[15px]">
-                    {item.name}
-                  </span>
-                </span>
-                <span
-                  className="num w-[4.5rem] shrink-0 whitespace-nowrap text-right text-[13px] font-semibold leading-5 sm:w-[5.5rem] sm:text-[15px]"
-                  style={{ color: changeColor(item.changePct) }}
-                  aria-label={
-                    item.changePct === null
-                      ? `${item.name}暂无数据`
-                      : `${item.name}${item.changePct > 0 ? "涨" : item.changePct < 0 ? "跌" : "平"}${fmtPct(item.changePct)}`
-                  }
-                >
-                  {item.changePct === null
-                    ? "--"
-                    : `${item.changePct > 0 ? "▲" : item.changePct < 0 ? "▼" : "—"} ${fmtPct(item.changePct)}`}
-                </span>
-              </span>
-              <span className="block truncate pt-0.5 text-[11px] leading-4 text-[var(--dim)]">
-                {item.indexName} · {item.code}
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
+      {/* The grid always renders (tiles show -- when a value is
+          missing) and group errors live in the section's reserved
+          status line, so a refresh landing can never collapse or
+          grow this block. */}
+      <ul className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
+        {group.items.map((item) => (
+          <SectorTile
+            key={item.code}
+            name={item.name}
+            icon={item.icon}
+            code={item.code}
+            indexName={item.indexName}
+            changePct={item.changePct}
+          />
+        ))}
+      </ul>
       <p className="mt-2 h-4 overflow-hidden text-xs leading-4 text-[var(--dim)]">
         数据由{group.source}提供 · {props.dateLabel}
         {intraday ? "涨跌（对上一交易日收盘）" : "收盘涨跌"}
         {group.tradeDate ? `（${fmtTradeDate(group.tradeDate)}）` : ""}
       </p>
     </div>
+  );
+});
+
+// One sector tile, memoised on primitive props: a board refresh
+// replaces every item object, but a tile whose changePct did not move
+// skips rendering entirely, so only the digits that actually changed
+// repaint — the same isolation the realtime price cells use. Before
+// this the tiles were plain <li> elements and every refresh
+// re-rendered all 18 (emoji included) at once.
+const SectorTile = memo(function SectorTile(props: {
+  name: string;
+  icon: string;
+  code: string;
+  indexName: string;
+  changePct: number | null;
+}) {
+  const { changePct } = props;
+  return (
+    <li
+      title={`${props.indexName} ${props.code}`}
+      className="h-[58px] rounded-xl border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-2.5 sm:px-3"
+    >
+      <span className="flex items-center justify-between gap-2">
+        <span className="flex min-w-0 items-center gap-1">
+          <span aria-hidden="true" className="shrink-0">
+            {props.icon}
+          </span>
+          <span className="truncate text-[13px] font-medium leading-5 sm:text-[15px]">
+            {props.name}
+          </span>
+        </span>
+        <span
+          className="num w-[4.5rem] shrink-0 whitespace-nowrap text-right text-[13px] font-semibold leading-5 sm:w-[5.5rem] sm:text-[15px]"
+          style={{ color: changeColor(changePct) }}
+          aria-label={
+            changePct === null
+              ? `${props.name}暂无数据`
+              : `${props.name}${changePct > 0 ? "涨" : changePct < 0 ? "跌" : "平"}${fmtPct(changePct)}`
+          }
+        >
+          {changePct === null
+            ? "--"
+            : `${changePct > 0 ? "▲" : changePct < 0 ? "▼" : "—"} ${fmtPct(changePct)}`}
+        </span>
+      </span>
+      <span className="block truncate pt-0.5 text-[11px] leading-4 text-[var(--dim)]">
+        {props.indexName} · {props.code}
+      </span>
+    </li>
   );
 });
 
