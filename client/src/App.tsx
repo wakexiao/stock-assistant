@@ -67,6 +67,34 @@ let realtimeRefetch: (() => Promise<void>) | null = null;
 // back to 同花顺 as before.
 let realtimeEmptyPolls = 0;
 const REALTIME_FALLBACK_AFTER_EMPTY_POLLS = 3;
+// First Sina fetch settled (quotes, empty, or error). The page-entry
+// auto-refresh waits for this before deciding whether the 同花顺
+// background job is needed at all (pass 9, 进入页面默认会去刷新持仓
+// 列表，刷新完后也会刷新）: it used to fire blindly on mount, and
+// whenever the cached fallback was over 5 minutes old — nearly every
+// entry — a ~minute-long job ran and its landing repainted the page
+// behind the holdings list, even though the displayed prices already
+// came from Sina. Now entry waits ~a second for Sina; if quotes are
+// live, the server starts the job only for a stale valuation
+// snapshot (tier badges), and in the common case nothing runs, no
+// 刷新中… spinner appears, and there is no landing at all.
+let realtimeSettled = false;
+const realtimeSettleWaiters = new Set<() => void>();
+
+function markRealtimeSettled(): void {
+  if (realtimeSettled) return;
+  realtimeSettled = true;
+  const waiters = [...realtimeSettleWaiters];
+  realtimeSettleWaiters.clear();
+  for (const waiter of waiters) waiter();
+}
+
+function whenRealtimeSettled(): Promise<void> {
+  if (realtimeSettled) return Promise.resolve();
+  return new Promise((resolve) => {
+    realtimeSettleWaiters.add(resolve);
+  });
+}
 
 function subscribeRealtimeEntry(
   thscode: string,
@@ -101,6 +129,7 @@ function notifyRealtimeLabel(): void {
 }
 
 function applyRealtimeQuotes(quotes: RealtimeQuote[]): void {
+  markRealtimeSettled();
   // Empty = Sina unreachable this poll. Keep the last good quotes
   // through a transient failure (see above); after several empty
   // polls in a row, clear them so rows fall back to 同花顺.
@@ -163,71 +192,186 @@ function useRealtimeSourceLabel(): string | null {
   );
 }
 
-// Cached 同花顺 fallback prices, kept in a plain map instead of row
-// props (2026-12-18, "点刷新行情页面空白闪一下"): a price-job landing
-// rewrites every stock's favLastPrice/favChangePct, and when those
-// rode in as row props every holdings row re-rendered and repainted
-// at once even though the displayed digits come from the Sina quote
-// and did not change — ten transformed row layers re-rasterising in
-// the same frame is what the phone webview showed as a blank flash
-// (scroll position never moved, screenshot diff was empty). Sections
-// record the latest fallback here during render (idempotent write,
-// before their rows render); LivePrice reads it only when no Sina
-// quote is live, so a landing whose visible digits are unchanged now
-// re-renders zero rows, and a later quote outage still falls back to
-// the freshest 同花顺 price.
+// Cached 同花顺 fallback prices + valuation tier badges, kept in
+// per-code stores instead of row props (2026-12-18, "点刷新行情页面
+// 空白闪一下"; badges joined in pass 9): a price-job landing rewrites
+// every stock's favLastPrice/favChangePct, and when those rode in as
+// row props every holdings row re-rendered and repainted at once even
+// though the displayed digits come from the Sina quote and did not
+// change — ten transformed row layers re-rasterising in the same
+// frame is what the phone webview showed as a blank flash (scroll
+// position never moved, screenshot diff was empty). LivePrice reads
+// the fallback only when no Sina quote is live, so a landing whose
+// visible digits are unchanged re-renders zero rows, and a later
+// quote outage still falls back to the freshest 同花顺 price. The
+// tier badge works the same way: the row subscribes to its own
+// stock's tier entry, so a valuation landing repaints only the badge
+// (and aria-label) of a stock whose tier actually moved.
+//
+// Two writers, with precedence: the home payload SEEDS both stores
+// (first paint, optimistic rows) but only fills codes not yet
+// present — after a price landing the home payload's fallback/tier
+// fields are stale relative to the stores, and a section re-render
+// recording them again would flip cells/badges back. The
+// authoritative writer is the ["list-prices"] query (getListPrices),
+// invalidated by savePrices / detail save / analysis save; it
+// overwrites. That split is what lets a price landing skip the
+// ["home"] query entirely (pass 9).
 interface FallbackEntry {
   price: number | null;
   changePct: number | null;
 }
 
+interface TierEntry {
+  tier: HomeStock["valuationTier"];
+  source: HomeStock["valuationTierSource"];
+}
+
+interface ListPriceItem {
+  thscode: string;
+  favLastPrice: number | null;
+  favChangePct: number | null;
+  favUpdatedAt: string | null;
+  valuationTier: HomeStock["valuationTier"];
+  valuationTierSource: HomeStock["valuationTierSource"];
+}
+
 const EMPTY_FALLBACK_ENTRY: FallbackEntry = { price: null, changePct: null };
 const fallbackEntries = new Map<string, FallbackEntry>();
 const fallbackEntryListeners = new Map<string, Set<() => void>>();
-// Notifications are deferred to a microtask: sections record fallbacks
-// during render, and notifying then would setState in price cells
+const tierEntries = new Map<string, TierEntry>();
+const tierEntryListeners = new Map<string, Set<() => void>>();
+// Freshest fallback stamp across tracked stocks, for the
+// 「价格：同花顺 · 更新于 …」 source line when Sina is down. It used
+// to be derived from the home payload, but price landings no longer
+// re-read home (pass 9), so the label would have kept showing the
+// pre-refresh time after a successful refresh.
+let fallbackUpdatedAt: string | null = null;
+const fallbackUpdatedAtListeners = new Set<() => void>();
+let fallbackUpdatedAtNotifyPending = false;
+// Notifications are deferred to a microtask: sections seed during
+// render, and notifying then would setState in price cells
 // mid-render. The map write itself is synchronous, so first paint and
 // quote-outage fallback always read the freshest value; the deferred
-// notify then re-renders only the cells whose fallback actually moved
-// (the no-Sina path, where the fallback IS the displayed price).
+// notify then re-renders only the cells/badges that actually moved.
 const fallbackNotifyPending = new Set<string>();
-let fallbackNotifyScheduled = false;
+const tierNotifyPending = new Set<string>();
+let listPriceNotifyScheduled = false;
 
-function rememberFallbackPrices(stocks: HomeStock[]): void {
-  for (const stock of stocks) {
-    const prev = fallbackEntries.get(stock.thscode);
-    if (
-      prev &&
-      prev.price === stock.favLastPrice &&
-      prev.changePct === stock.favChangePct
-    ) {
-      continue;
+function scheduleListPriceNotify(): void {
+  if (
+    (fallbackNotifyPending.size === 0 &&
+      tierNotifyPending.size === 0 &&
+      !fallbackUpdatedAtNotifyPending) ||
+    listPriceNotifyScheduled
+  ) {
+    return;
+  }
+  listPriceNotifyScheduled = true;
+  queueMicrotask(() => {
+    listPriceNotifyScheduled = false;
+    if (fallbackUpdatedAtNotifyPending) {
+      fallbackUpdatedAtNotifyPending = false;
+      for (const listener of fallbackUpdatedAtListeners) listener();
     }
-    fallbackEntries.set(stock.thscode, {
-      price: stock.favLastPrice,
-      changePct: stock.favChangePct,
-    });
-    fallbackNotifyPending.add(stock.thscode);
+    const fallbackCodes = [...fallbackNotifyPending];
+    fallbackNotifyPending.clear();
+    for (const code of fallbackCodes) {
+      // A live Sina quote is what the cell displays; a fallback-only
+      // change must not re-render it (2026-12-18 pass 5: every price
+      // job landing still woke all ten price cells through this
+      // notify even though their visible digits never changed). The
+      // map already holds the fresh fallback, and a later quote
+      // outage notifies the entry itself, so the cell then reads it.
+      if (realtimeEntries.has(code)) continue;
+      const set = fallbackEntryListeners.get(code);
+      if (set) for (const listener of set) listener();
+    }
+    const tierCodes = [...tierNotifyPending];
+    tierNotifyPending.clear();
+    for (const code of tierCodes) {
+      const set = tierEntryListeners.get(code);
+      if (set) for (const listener of set) listener();
+    }
+  });
+}
+
+function rememberListPrices(
+  items: ListPriceItem[],
+  authoritative = false,
+): void {
+  for (const item of items) {
+    const prevFallback = fallbackEntries.get(item.thscode);
+    if (
+      (authoritative || !prevFallback) &&
+      !(
+        prevFallback &&
+        prevFallback.price === item.favLastPrice &&
+        prevFallback.changePct === item.favChangePct
+      )
+    ) {
+      fallbackEntries.set(item.thscode, {
+        price: item.favLastPrice,
+        changePct: item.favChangePct,
+      });
+      fallbackNotifyPending.add(item.thscode);
+    }
+    const prevTier = tierEntries.get(item.thscode);
+    if (
+      (authoritative || !prevTier) &&
+      !(
+        prevTier &&
+        prevTier.tier === item.valuationTier &&
+        prevTier.source === item.valuationTierSource
+      )
+    ) {
+      tierEntries.set(item.thscode, {
+        tier: item.valuationTier,
+        source: item.valuationTierSource,
+      });
+      tierNotifyPending.add(item.thscode);
+    }
+    if (
+      item.favUpdatedAt &&
+      (!fallbackUpdatedAt || item.favUpdatedAt > fallbackUpdatedAt)
+    ) {
+      fallbackUpdatedAt = item.favUpdatedAt;
+      fallbackUpdatedAtNotifyPending = true;
+    }
   }
-  if (fallbackNotifyPending.size > 0 && !fallbackNotifyScheduled) {
-    fallbackNotifyScheduled = true;
-    queueMicrotask(() => {
-      fallbackNotifyScheduled = false;
-      const codes = [...fallbackNotifyPending];
-      fallbackNotifyPending.clear();
-      for (const code of codes) {
-        // A live Sina quote is what the cell displays; a fallback-only
-        // change must not re-render it (2026-12-18 pass 5: every price
-        // job landing still woke all ten price cells through this
-        // notify even though their visible digits never changed). The
-        // map already holds the fresh fallback, and a later quote
-        // outage notifies the entry itself, so the cell then reads it.
-        if (realtimeEntries.has(code)) continue;
-        const set = fallbackEntryListeners.get(code);
-        if (set) for (const listener of set) listener();
+  scheduleListPriceNotify();
+}
+
+function useFallbackUpdatedAt(): string | null {
+  return useSyncExternalStore(
+    (listener) => {
+      fallbackUpdatedAtListeners.add(listener);
+      return () => {
+        fallbackUpdatedAtListeners.delete(listener);
+      };
+    },
+    () => fallbackUpdatedAt,
+    () => null,
+  );
+}
+
+function useTierEntry(thscode: string): TierEntry | null {
+  return useSyncExternalStore(
+    (listener) => {
+      let set = tierEntryListeners.get(thscode);
+      if (!set) {
+        set = new Set();
+        tierEntryListeners.set(thscode, set);
       }
-    });
-  }
+      set.add(listener);
+      return () => {
+        set.delete(listener);
+        if (set.size === 0) tierEntryListeners.delete(thscode);
+      };
+    },
+    () => tierEntries.get(thscode) ?? null,
+    () => null,
+  );
 }
 
 function useFallbackEntry(thscode: string): FallbackEntry {
@@ -256,8 +400,10 @@ function useFallbackEntry(thscode: string): FallbackEntry {
 // lastViewedAt — none of those are displayed from the home payload
 // (prices come from the Sina store / fallback map; recent order is
 // the array order itself), so they are stripped from every
-// fingerprint below and the fresh fallbacks are recorded in the map
-// above for a later Sina outage.
+// fingerprint below. The valuation tier joined the stripped set in
+// pass 9: badges read the tier store (authoritative writer is the
+// ["list-prices"] query), so a home refetch whose only change is a
+// tier no longer replaces the lists either.
 // Pass 5 kept the whole previous payload only when NOTHING visible
 // changed; the moment one slice changed (a new briefing landing),
 // the refetch handed App brand-new holdings/groups/recent arrays, so
@@ -281,6 +427,8 @@ function stockVisibleFingerprint(s: HomeStock): string {
     favChangePct: null,
     favUpdatedAt: null,
     lastViewedAt: null,
+    valuationTier: null,
+    valuationTierSource: null,
   });
 }
 
@@ -353,7 +501,7 @@ function shareHomeData(oldData: unknown, newData: unknown): unknown {
   const oldHome = oldData as Home | undefined;
   const newHome = newData as Home;
   if (!oldHome) return newHome;
-  rememberFallbackPrices([
+  rememberListPrices([
     ...newHome.holdings,
     ...newHome.favorites,
     ...newHome.recent,
@@ -522,9 +670,23 @@ const LivePrice = memo(function LivePrice(props: {
 const PriceSourceText = memo(function PriceSourceText(props: {
   fallback: string;
   valuationNote?: boolean;
+  // Append the freshest fallback stamp from the list-price store
+  // (pass 9: the home payload no longer refreshes on price landings,
+  // so deriving 更新于 from it would show a stale time).
+  showUpdatedAt?: boolean;
 }) {
   const sourceLabel = useRealtimeSourceLabel();
-  if (!sourceLabel) return <>{props.fallback}</>;
+  const updatedAt = useFallbackUpdatedAt();
+  if (!sourceLabel) {
+    return (
+      <>
+        {props.fallback}
+        {props.showUpdatedAt && updatedAt
+          ? ` · 更新于 ${fmtDateTime(updatedAt)}`
+          : ""}
+      </>
+    );
+  }
   return (
     <>
       价格：<span className="num whitespace-nowrap">{sourceLabel}</span>
@@ -561,11 +723,19 @@ const RealtimePoller = memo(function RealtimePoller(props: {
     refetchOnWindowFocus: false,
     retry: false,
     staleTime: 0,
-    notifyOnChangeProps: ["data"],
+    // isError included so a failed first fetch still settles the
+    // entry auto-refresh decision; this component renders null, so
+    // its own re-render paints nothing.
+    notifyOnChangeProps: ["data", "isError"],
   });
   useEffect(() => {
     if (query.data) applyRealtimeQuotes(query.data.quotes);
   }, [query.data]);
+  useEffect(() => {
+    // A failed first fetch is also a settle: Sina is down, so the
+    // entry auto-refresh should run the 同花顺 job as before.
+    if (query.isError) markRealtimeSettled();
+  }, [query.isError]);
   useEffect(() => {
     realtimeRefetch = async () => {
       await query.refetch();
@@ -574,6 +744,37 @@ const RealtimePoller = memo(function RealtimePoller(props: {
       realtimeRefetch = null;
     };
   });
+  return null;
+});
+
+// Headless sync for fallback prices + tier badges (pass 9): owns the
+// ["list-prices"] query so a background price/valuation landing never
+// re-renders App or the lists — savePrices / detail save / analysis
+// save invalidate only this key, and the result is written into the
+// per-code stores above (authoritative), repainting only the price
+// cells / badges that moved. Before this, savePrices invalidated
+// ["home"] and the entry auto-refresh landing re-read the whole home
+// payload ~a minute after opening （进入页面默认会去刷新持仓列表，
+// 刷新完后也会刷新）. staleTime Infinity: refetches happen only on
+// those invalidations (plus one mount fetch reconciling anything
+// saved while the page was closed; identical content writes nothing
+// and notifies nobody).
+const ListPricesSync = memo(function ListPricesSync() {
+  const query = useQuery({
+    queryKey: ["list-prices"],
+    queryFn: () => api.getListPrices({}),
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
+    notifyOnChangeProps: ["data"],
+    placeholderData: (previous) => previous,
+    structuralSharing: (oldData: unknown, newData: unknown) =>
+      JSON.stringify(oldData) === JSON.stringify(newData)
+        ? oldData
+        : newData,
+  });
+  useEffect(() => {
+    if (query.data) rememberListPrices(query.data.items, true);
+  }, [query.data]);
   return null;
 });
 
@@ -1401,9 +1602,12 @@ export function App() {
 
   // One batched price refresh for holdings + watchlist together (they
   // share the same price columns); the server skips it when everything
-  // is fresh and reuses an already-running price job.
+  // is fresh and reuses an already-running price job. sinaLive tells
+  // the server the displayed prices already come from Sina, so only a
+  // stale valuation snapshot justifies starting the job (pass 9).
   const refreshPrices = useMutation({
-    mutationFn: (force: boolean) => api.refreshPrices({ force }),
+    mutationFn: (args: { force: boolean; sinaLive?: boolean }) =>
+      api.refreshPrices({ force: args.force, sinaLive: args.sinaLive ?? false }),
     onSuccess: (data) => {
       if (data.status === "pending" && data.jobId) {
         setPendingPriceJob(data.jobId);
@@ -1411,11 +1615,33 @@ export function App() {
     },
     onError: () => {},
   });
+  // Page-entry auto-refresh (pass 9, 进入页面默认会去刷新持仓列表，
+  // 刷新完后也会刷新）: this used to fire on mount, and a fallback
+  // older than 5 minutes — nearly every entry — started a ~minute
+  // 同花顺 job whose landing repainted the page behind the holdings
+  // list, even though Sina already supplied the displayed prices.
+  // Now the cached home payload renders first, the entry check waits
+  // for the first Sina fetch to settle, and with Sina live the server
+  // runs the job only for a stale valuation snapshot; the common
+  // entry starts nothing, shows no 刷新中…, and has no landing. Sina
+  // down (or never settling — no codes, home slow; 6s cap) runs the
+  // job as before, and its landing now touches only per-code stores
+  // via ["list-prices"], never ["home"].
   const refreshedOnce = useRef(false);
   useEffect(() => {
     if (refreshedOnce.current) return;
     refreshedOnce.current = true;
-    refreshPrices.mutate(false);
+    let cancelled = false;
+    const timer = window.setTimeout(() => markRealtimeSettled(), 6000);
+    void whenRealtimeSettled().then(() => {
+      window.clearTimeout(timer);
+      if (cancelled) return;
+      refreshPrices.mutate({ force: false, sinaLive: realtimeIsLive() });
+    });
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1434,15 +1660,20 @@ export function App() {
     if (!job || job.status === "pending" || handledJobs.current.has(job.jobId)) return;
     handledJobs.current.add(job.jobId);
     setPendingPriceJob(null);
-    // No home invalidation here: savePrices already broadcasts
-    // ["home"] from the server, and invalidating again from the job
-    // poll queued a second refetch landing right behind the first —
-    // two whole-page data landings per refresh (2026-12-18 pass 5).
+    // No home invalidation here (pass 5 double landing; pass 9 the
+    // landing does not touch ["home"] at all): savePrices broadcasts
+    // ["list-prices"], and the per-code stores repaint only moved
+    // cells/badges. Refetch that small query once here too in case
+    // the broadcast raced the poll — an identical second landing
+    // writes nothing and notifies nobody.
+    if (job.status === "done") {
+      queryClient.invalidateQueries({ queryKey: ["list-prices"] });
+    }
     // A stock added while this job was running was not in its batch;
     // check once more so its price fills in without another manual refresh.
     if (job.status === "done" && priceRecheckArmed.current) {
       priceRecheckArmed.current = false;
-      refreshPrices.mutate(false);
+      refreshPrices.mutate({ force: false, sinaLive: realtimeIsLive() });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [priceJob.data, queryClient]);
@@ -1452,7 +1683,10 @@ export function App() {
   // single recheck when it finishes.
   function refreshPricesAfterAdd() {
     if (pendingPriceJob !== null) priceRecheckArmed.current = true;
-    refreshPrices.mutate(false);
+    // With Sina live the new row's price arrives via the realtime
+    // codes change; the job then only fills a missing/stale valuation
+    // badge. Sina down, it fills the fallback price as before.
+    refreshPrices.mutate({ force: false, sinaLive: realtimeIsLive() });
   }
 
   // Group operations are optimistic: the tab/list updates the moment the
@@ -2173,16 +2407,21 @@ export function App() {
   // re-render (search typing, job polling, a home invalidation that
   // only changed the briefing) does not repaint the holdings list,
   // the briefing card and the sector board with it.
+  // The 刷新行情 spinner is driven by a manual tap or a price job
+  // that actually started — not by refreshPrices.isPending: the
+  // page-entry check is a brief mutation that usually starts no job,
+  // and driving the button from it flipped 刷新行情 → 刷新中… →
+  // 刷新行情 on every entry (pass 9).
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const refreshListPrices = useCallback(() => {
     // 刷新行情 with Sina live refetches ONLY Sina: the displayed
     // prices update per cell and nothing else on the page is touched
     // — no 同花顺 background job, no home invalidation, no whole-page
     // landing. The 同花顺 job (fallback prices + valuation snapshot)
-    // still runs on page open when stale, and from this button only
-    // when Sina is down and the fallback is what is displayed
-    // (2026-12-18 pass 5: the job landing was the remaining
-    // whole-page repaint behind "点刷新行情还是会刷新").
+    // runs from this button only when Sina is down and the fallback
+    // is what is displayed (2026-12-18 pass 5: the job landing was
+    // the remaining whole-page repaint behind "点刷新行情还是会
+    // 刷新"; pass 9 its landing touches only per-code stores).
     if (realtimeIsLive()) {
       setManualRefreshing(true);
       void requestRealtimeRefetch().finally(() =>
@@ -2190,7 +2429,11 @@ export function App() {
       );
       return;
     }
-    refreshPrices.mutate(true);
+    setManualRefreshing(true);
+    refreshPrices.mutate(
+      { force: true },
+      { onSettled: () => setManualRefreshing(false) },
+    );
     void requestRealtimeRefetch();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -2354,6 +2597,7 @@ export function App() {
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
       <RealtimePoller codesKey={realtimeCodesKey} />
+      <ListPricesSync />
       {selected ? (
         <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--bg)] pt-safe">
           <div className="mx-auto flex w-full max-w-3xl items-center justify-between gap-3 px-4 pb-3 pt-3">
@@ -2680,7 +2924,7 @@ export function App() {
             </section>
             <HoldingsSection
               holdings={home.data?.holdings ?? EMPTY_STOCKS}
-              refreshing={manualRefreshing || refreshPrices.isPending || pendingPriceJob !== null}
+              refreshing={manualRefreshing || pendingPriceJob !== null}
               onRefresh={refreshListPrices}
               onOpen={openStock}
               onRemove={removeHolding}
@@ -2707,7 +2951,7 @@ export function App() {
           <GroupPanel
             key={activeGroup.id}
             group={activeGroup}
-            refreshing={manualRefreshing || refreshPrices.isPending || pendingPriceJob !== null}
+            refreshing={manualRefreshing || pendingPriceJob !== null}
             onRefresh={refreshListPrices}
             onOpen={openStock}
             onRemoveMember={removeGroupMember}
@@ -2735,7 +2979,7 @@ export function App() {
         <footer className="pt-10 text-xs leading-relaxed text-[var(--dim)]">
           列表与详情头部价格为新浪实时行情（盘中每 4 秒刷新，接口异常时回退同花顺缓存），分析、估值与财务数据由同花顺金融数据 API 提供，美股板块为 Yahoo Finance
           主题/板块 ETF 代理行情，行情可能有延迟。页面内容仅供参考，不构成投资建议。
-          <span className="num block pt-1">版本标记 1218-防闪8 · 构建 12-18 16:49</span>
+          <span className="num block pt-1">版本标记 1218-防闪9 · 构建 12-18 16:55</span>
         </footer>
       </main>
     </div>
@@ -2963,13 +3207,13 @@ const GroupPicker = memo(function GroupPicker(props: {
 
 // ---- memoized stock rows ----
 // Every list row takes primitive props + stable callbacks, never the
-// stock object. A home refetch (manual 刷新行情 landing, scheduled
-// briefing save, valuation snapshot) replaces every stock object whose
-// favUpdatedAt moved; object-identity props re-rendered all rows at
-// once — the whole list repainted and read as a page refresh. Now a
-// row re-renders only when its own name/tier changed (fallback prices
-// live in the fallbackPrices map, not in props), and the realtime
-// cell inside still updates itself per poll.
+// stock object. A home refetch (scheduled briefing save, membership
+// change) replaces stock objects; object-identity props re-rendered
+// all rows at once — the whole list repainted and read as a page
+// refresh. Now a row re-renders only when its own name changed or its
+// tier entry moved (fallback prices and tier badges live in per-code
+// stores, not in props — pass 9), and the realtime cell inside still
+// updates itself per poll.
 interface StockRowProps {
   thscode: string;
   ticker: string;
@@ -2998,6 +3242,12 @@ const HoldingsRow = memo(function HoldingsRow(
     onOpenChange: (thscode: string, open: boolean) => void;
   },
 ) {
+  // Tier from the per-code store (pass 9): a valuation landing
+  // re-renders only the row whose tier moved; props are the home
+  // seed for the first paint before the store is filled.
+  const tierEntry = useTierEntry(props.thscode);
+  const tier = tierEntry ? tierEntry.tier : props.tier;
+  const tierSource = tierEntry ? tierEntry.source : props.tierSource;
   return (
     <SwipeDeleteRow
       open={props.open}
@@ -3007,14 +3257,14 @@ const HoldingsRow = memo(function HoldingsRow(
       onDelete={() => props.onRemove(rowRef(props))}
     >
       <TapButton
-        ariaLabel={`查看持仓 ${props.name} ${props.thscode} 的分析${props.tier ? `，估值${props.tier}` : ""}`}
+        ariaLabel={`查看持仓 ${props.name} ${props.thscode} 的分析${tier ? `，估值${tier}` : ""}`}
         onTap={() => props.onOpen(rowRef(props))}
         className="flex min-h-[68px] min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
       >
         <span className="min-w-0">
           <span className="flex items-center gap-1.5">
             <span className="truncate text-base font-medium">{props.name}</span>
-            <ListTierBadge tier={props.tier} source={props.tierSource} />
+            <ListTierBadge tier={tier} source={tierSource} />
           </span>
           <span className="num block text-sm text-[var(--dim)]">
             {props.thscode}
@@ -3040,6 +3290,9 @@ const GroupMemberRow = memo(function GroupMemberRow(
     onMove: (thscode: string, direction: -1 | 1) => void;
   },
 ) {
+  const tierEntry = useTierEntry(props.thscode);
+  const tier = tierEntry ? tierEntry.tier : props.tier;
+  const tierSource = tierEntry ? tierEntry.source : props.tierSource;
   return (
     <SwipeDeleteRow
       open={props.open}
@@ -3050,7 +3303,7 @@ const GroupMemberRow = memo(function GroupMemberRow(
       disabled={props.sorting}
     >
       <TapButton
-        ariaLabel={`查看 ${props.name} ${props.thscode} 的分析${props.tier ? `，估值${props.tier}` : ""}`}
+        ariaLabel={`查看 ${props.name} ${props.thscode} 的分析${tier ? `，估值${tier}` : ""}`}
         onTap={() => {
           if (!props.sorting) props.onOpen(rowRef(props));
         }}
@@ -3059,7 +3312,7 @@ const GroupMemberRow = memo(function GroupMemberRow(
         <span className="min-w-0">
           <span className="flex items-center gap-1.5">
             <span className="truncate text-base font-medium">{props.name}</span>
-            <ListTierBadge tier={props.tier} source={props.tierSource} />
+            <ListTierBadge tier={tier} source={tierSource} />
           </span>
           <span className="num block text-sm text-[var(--dim)]">
             {props.thscode}
@@ -3228,12 +3481,7 @@ const GroupPanel = memo(function GroupPanel(props: {
       setOpenSwipeCode(open ? thscode : null),
     [],
   );
-  rememberFallbackPrices(group.stocks);
-  const updatedAt = group.stocks
-    .map((s) => s.favUpdatedAt)
-    .filter((t): t is string => t !== null)
-    .sort()
-    .at(-1);
+  rememberListPrices(group.stocks);
   const groupBriefing = useMemo(
     () =>
       group.latestBriefing
@@ -3424,7 +3672,8 @@ const GroupPanel = memo(function GroupPanel(props: {
         <p className="mt-2 min-h-8 text-xs leading-4 text-[var(--dim)] sm:min-h-4">
           <PriceSourceText
             valuationNote
-            fallback={`价格：同花顺${updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}`}
+            showUpdatedAt
+            fallback="价格：同花顺"
           />
           。
         </p>
@@ -3459,12 +3708,7 @@ const HoldingsSection = memo(function HoldingsSection(props: {
       setOpenSwipeCode(open ? thscode : null),
     [],
   );
-  rememberFallbackPrices(props.holdings);
-  const updatedAt = props.holdings
-    .map((h) => h.favUpdatedAt)
-    .filter((t): t is string => t !== null)
-    .sort()
-    .at(-1);
+  rememberListPrices(props.holdings);
   return (
     <section className="pt-8">
       <div className="flex items-baseline justify-between gap-3">
@@ -3521,7 +3765,8 @@ const HoldingsSection = memo(function HoldingsSection(props: {
       <p className="mt-2 min-h-8 text-xs leading-4 text-[var(--dim)] sm:min-h-4">
         <PriceSourceText
           valuationNote
-          fallback={`价格：同花顺${updatedAt ? ` · 更新于 ${fmtDateTime(updatedAt)}` : ""}`}
+          showUpdatedAt
+          fallback="价格：同花顺"
         />
         。
       </p>
@@ -4466,7 +4711,7 @@ const StockList = memo(function StockList(props: {
   onClear?: () => void;
   clearing?: boolean;
 }) {
-  rememberFallbackPrices(props.stocks);
+  rememberListPrices(props.stocks);
   return (
     <section className="pt-8">
       <div className="flex items-baseline justify-between gap-3">

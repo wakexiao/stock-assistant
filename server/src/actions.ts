@@ -665,6 +665,31 @@ function listTier(
   };
 }
 
+// Cached Muse analysis tier per stock, for the list valuation badge
+// (getHome seeds it, getListPrices is the authoritative refresh path).
+async function analysisTierByCode(
+  ctx: Ctx,
+): Promise<Map<string, ValuationTier>> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select({
+      thscode: schema.analyses.thscode,
+      payload: schema.analyses.payload,
+    })
+    .from(schema.analyses);
+  const byCode = new Map<string, ValuationTier>();
+  for (const a of rows) {
+    const parsed = analysisPayload.safeParse(JSON.parse(a.payload));
+    if (!parsed.success) continue;
+    const tier =
+      parsed.data.valuationTier ??
+      tierFromText(parsed.data.valuation) ??
+      tierFromText(parsed.data.verdict);
+    if (tier) byCode.set(a.thscode, tier);
+  }
+  return byCode;
+}
+
 // ---- 稳健推荐与依据 grading ----
 // Backtest calibration (technical_analysis skill, 2026-12-15; 20 stocks,
 // ~5 years): confirmation entry （跌破布林下轨后 5 日内收回轨内） 20-day
@@ -1397,7 +1422,7 @@ export const Actions = {
       // Independent reads in parallel; group briefings fetch only the
       // latest row per group (bodies are long and accumulate), and the
       // briefing total is a COUNT instead of loading every briefing.
-      const [rows, members, groupRows, latestGroupBriefingIds, briefings, briefingTotal, analysisRows] =
+      const [rows, members, groupRows, latestGroupBriefingIds, briefings, briefingTotal, analysisTiers] =
         await Promise.all([
           db
             .select()
@@ -1418,25 +1443,10 @@ export const Actions = {
             .orderBy(desc(schema.briefings.id))
             .limit(1),
           db.select({ value: count() }).from(schema.briefings),
-          // Cached analyses, for the valuation tier badge next to each
-          // name in the holdings / watchlist lists.
-          db
-            .select({
-              thscode: schema.analyses.thscode,
-              payload: schema.analyses.payload,
-            })
-            .from(schema.analyses),
+          // Cached analysis tiers, for the valuation badge next to
+          // each name in the holdings / watchlist lists.
+          analysisTierByCode(ctx),
         ]);
-      const analysisTierByCode = new Map<string, ValuationTier>();
-      for (const a of analysisRows) {
-        const parsed = analysisPayload.safeParse(JSON.parse(a.payload));
-        if (!parsed.success) continue;
-        const tier =
-          parsed.data.valuationTier ??
-          tierFromText(parsed.data.valuation) ??
-          tierFromText(parsed.data.verdict);
-        if (tier) analysisTierByCode.set(a.thscode, tier);
-      }
       const latestIds = latestGroupBriefingIds
         .map((r) => r.id)
         .filter((id): id is number => id !== null);
@@ -1466,7 +1476,7 @@ export const Actions = {
         favChangePct: row.favChangePct,
         favUpdatedAt: row.favUpdatedAt?.toISOString() ?? null,
         groupIds: groupIdsByCode.get(row.thscode) ?? [],
-        ...listTier(row, analysisTierByCode.get(row.thscode) ?? null),
+        ...listTier(row, analysisTiers.get(row.thscode) ?? null),
       }));
       const byCode = new Map(mapped.map((s) => [s.thscode, s]));
       const groups = groupRows.map((g) => {
@@ -1575,6 +1585,57 @@ export const Actions = {
               generatedAt: latest.generatedAt.toISOString(),
             }
           : null,
+      };
+    },
+  }),
+
+  // List fallback prices + valuation tier badges through their own
+  // small query, NOT getHome (2026-12-18 pass 9, 进入页面默认会去刷新
+  // 持仓列表，刷新完后也会刷新）: entering the page auto-started the
+  // 同花顺 price job whenever the cached fallback was over 5 minutes
+  // old, and its landing invalidated ["home"], so ~a minute after
+  // opening, the whole home payload was re-read and the page repainted
+  // behind the holdings list — the same mechanism pass 8 removed from
+  // the briefing card. savePrices (and the detail/analysis saves that
+  // also move badge inputs) now invalidate only ["list-prices"]; the
+  // client writes the result into per-code stores, so a landing
+  // repaints only the price cells / tier badges that actually moved
+  // and App, holdings, tabs, briefing and sector board never
+  // re-render. getHome still seeds the same fields for first paint.
+  getListPrices: defineAction({
+    description:
+      "Returns the cached 同花顺 fallback price, change percent and valuation tier badge for every tracked stock. Read through its own small query so a background price/valuation refresh landing updates only the moved price cells and badges, never the whole home page.",
+    request: z.object({}),
+    response: z.object({
+      items: z.array(
+        z.object({
+          thscode: z.string(),
+          favLastPrice: num,
+          favChangePct: num,
+          favUpdatedAt: z.string().nullable(),
+          valuationTier: z
+            .enum(["低估", "合理", "偏高", "高估", "不适用"])
+            .nullable(),
+          valuationTierSource: z
+            .enum(["analysis", "preliminary"])
+            .nullable(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const [rows, analysisTiers] = await Promise.all([
+        db.select().from(schema.stocks),
+        analysisTierByCode(ctx),
+      ]);
+      return {
+        items: rows.map((row) => ({
+          thscode: row.thscode,
+          favLastPrice: row.favLastPrice,
+          favChangePct: row.favChangePct,
+          favUpdatedAt: row.favUpdatedAt?.toISOString() ?? null,
+          ...listTier(row, analysisTiers.get(row.thscode) ?? null),
+        })),
       };
     },
   }),
@@ -1926,8 +1987,11 @@ export const Actions = {
 
   refreshPrices: defineAction({
     description:
-      "Starts one background job refreshing latest price, change percent and the batch valuation snapshot (for the list valuation tier badges) for holdings and watchlist stocks together in batched 同花顺 snapshot calls when stale (or forced). Reuses an already-running price job instead of spawning another. Poll with getJob.",
-    request: z.object({ force: z.boolean().default(false) }),
+      "Starts one background job refreshing latest price, change percent and the batch valuation snapshot (for the list valuation tier badges) for holdings and watchlist stocks together in batched 同花顺 snapshot calls when stale (or forced). With sinaLive=true (page entry / after adding a stock, while Sina realtime quotes are the displayed prices) the job starts only when the valuation snapshot is stale — a stale 同花顺 fallback price alone no longer triggers it, so entering the page does not run a background refresh whose landing repaints the list. Reuses an already-running price job instead of spawning another. Poll with getJob.",
+    request: z.object({
+      force: z.boolean().default(false),
+      sinaLive: z.boolean().default(false),
+    }),
     response: z.object({
       status: jobStatus,
       jobId: z.number().nullable(),
@@ -1953,6 +2017,9 @@ export const Actions = {
         "favorites",
         "saveFavoritePrices",
         "刷新持仓与自选行情",
+        // Sina live: displayed prices are already fresh; only a stale
+        // valuation snapshot (tier badges) justifies the job.
+        args.sinaLive && !args.force,
       );
     },
   }),
@@ -2147,8 +2214,10 @@ export const Actions = {
   // ctx.invalidateQueries: the client applies them optimistically and
   // keeps its current tab/scroll/open stock. Broadcasting an invalidation
   // made every open client refetch everything and visibly reset the page
-  // back to the holdings tab. Only background saves (prices, briefings)
-  // invalidate, and only the ["home"] query.
+  // back to the holdings tab. Only background saves invalidate, and
+  // only their own small query (["list-prices"], ["briefing"],
+  // ["group-briefing", id], ["sector-boards"]) — never ["home"], whose
+  // landing repaints the whole page behind whatever changed.
   createGroup: defineAction({
     description: "Creates a new watchlist （自选） group with a custom name; it becomes a new tab on the home page.",
     request: z.object({ name: z.string().trim().min(1, "先给自选组起个名字。").max(20, "组名最多 20 个字。") }),
@@ -2480,6 +2549,9 @@ export const Actions = {
           .update(schema.stocks)
           .set(stockUpdate)
           .where(eq(schema.stocks.thscode, payload.thscode));
+        // Fallback price / badge inputs moved: refresh only the
+        // per-code list stores, never the home payload (pass 9).
+        ctx.invalidateQueries(["list-prices"]);
       }
       await finishJob(ctx, job.id, null);
       return { ok: true };
@@ -2568,6 +2640,9 @@ export const Actions = {
           target: schema.analyses.thscode,
           set: { payload: JSON.stringify(payload), generatedAt: now },
         });
+      // The list tier badge now reads this analysis: refresh only
+      // the per-code badge store, never the home payload (pass 9).
+      ctx.invalidateQueries(["list-prices"]);
       await finishJob(ctx, job.id, null);
       return { ok: true };
     },
@@ -2752,6 +2827,12 @@ async function startPriceRefresh(
   kind: "favorites" | "holdings",
   saveAction: string,
   what: string,
+  // Page entry with Sina live (pass 9): the displayed prices come
+  // from Sina, so a stale 同花顺 fallback alone must not start the
+  // job — its landing a minute after opening read as the page
+  // refreshing itself. Only a stale/missing valuation snapshot
+  // (the tier badges, which Sina cannot supply) still triggers it.
+  valuationOnly = false,
 ): Promise<{
   status: "pending" | "done" | "failed";
   jobId: number | null;
@@ -2763,8 +2844,11 @@ async function startPriceRefresh(
   }
   const allFresh = rows.every(
     (row) =>
-      row.favUpdatedAt &&
-      Date.now() - row.favUpdatedAt.getTime() < FAVORITE_FRESH_MS &&
+      // In valuationOnly mode the fallback price age is ignored:
+      // Sina is what the list displays.
+      (valuationOnly ||
+        (row.favUpdatedAt &&
+          Date.now() - row.favUpdatedAt.getTime() < FAVORITE_FRESH_MS)) &&
       // The valuation snapshot rides this job; a missing/stale one
       // (e.g. first open after the tier badges shipped) also refreshes.
       (row.assetType === "fund-etf" ||
@@ -2860,7 +2944,13 @@ async function savePrices(
       .where(eq(schema.stocks.thscode, item.thscode));
   }
   await finishJob(ctx, job.id, null);
-  ctx.invalidateQueries(["home"]);
+  // Only the list-prices query (pass 9): invalidating ["home"] here
+  // re-read the whole home payload on every price landing — on page
+  // entry that was the auto-refresh finishing ~a minute after opening
+  // and repainting the page behind the holdings list. The client
+  // writes fallback prices + tier badges into per-code stores, so
+  // only moved cells/badges repaint.
+  ctx.invalidateQueries(["list-prices"]);
   return { ok: true, updated: payload.items.length };
 }
 
