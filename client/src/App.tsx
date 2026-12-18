@@ -205,13 +205,20 @@ function todayShanghai(now: Date): string {
 // change: no background tint, no transition, nothing else on the row
 // repaints. The cell has a fixed width/height and tabular digits, so
 // a price gaining/losing a digit never shifts the row layout.
+// Primitive props only (not the stock object): a home refetch replaces
+// every stock object whose favUpdatedAt moved, and object identity
+// would re-render every price cell even when the displayed digits are
+// unchanged. With primitives, memo skips the cell unless its own
+// fallback price/pct actually changed.
 const LivePrice = memo(function LivePrice(props: {
-  stock: HomeStock;
+  thscode: string;
+  fallbackPrice: number | null;
+  fallbackChangePct: number | null;
   pctClassName?: string;
 }) {
-  const { quote } = useRealtimeEntry(props.stock.thscode);
-  const price = quote?.price ?? props.stock.favLastPrice;
-  const changePct = quote?.changePct ?? props.stock.favChangePct;
+  const { quote } = useRealtimeEntry(props.thscode);
+  const price = quote?.price ?? props.fallbackPrice;
+  const changePct = quote?.changePct ?? props.fallbackChangePct;
   return (
     <span className="flex h-11 w-[4.75rem] shrink-0 flex-col justify-center text-right">
       <span className="num block whitespace-nowrap text-base font-semibold leading-6">
@@ -233,7 +240,7 @@ const LivePrice = memo(function LivePrice(props: {
 // "价格：新浪实时 · 09:44:21（盘中每 4 秒自动刷新）…" source note under
 // a list. Only this text node updates when the quote time ticks; the
 // time is tabular + nowrap so it cannot jitter the paragraph layout.
-function PriceSourceText(props: {
+const PriceSourceText = memo(function PriceSourceText(props: {
   fallback: string;
   valuationNote?: boolean;
 }) {
@@ -246,7 +253,7 @@ function PriceSourceText(props: {
       {props.valuationNote ? "，估值与分析由同花顺提供" : ""}
     </>
   );
-}
+});
 
 // Headless poller: owns the 4s realtime query so its result never
 // re-renders App or the list — it only writes into the realtime store
@@ -275,6 +282,7 @@ const RealtimePoller = memo(function RealtimePoller(props: {
     refetchOnWindowFocus: false,
     retry: false,
     staleTime: 0,
+    notifyOnChangeProps: ["data"],
   });
   useEffect(() => {
     if (query.data) applyRealtimeQuotes(query.data.quotes);
@@ -829,15 +837,49 @@ function mapStockEverywhere(
   thscode: string,
   update: (stock: HomeStock) => HomeStock,
 ): Home {
-  const mapList = (list: HomeStock[]) =>
-    list.map((s) => (s.thscode === thscode ? update(s) : s));
+  // Identity-preserving: a list/group that does not contain the stock
+  // (or whose copy is unchanged) keeps its exact array/object identity,
+  // so memoized sections and rows for untouched lists never re-render
+  // on an optimistic toggle elsewhere.
+  const mapList = (list: HomeStock[]): HomeStock[] => {
+    let changed = false;
+    const next = list.map((s) => {
+      if (s.thscode !== thscode) return s;
+      const updated = update(s);
+      if (updated !== s) changed = true;
+      return updated;
+    });
+    return changed ? next : list;
+  };
+  let groupsChanged = false;
+  const groups = home.groups.map((g) => {
+    const stocks = mapList(g.stocks);
+    if (stocks === g.stocks) return g;
+    groupsChanged = true;
+    return { ...g, stocks };
+  });
   return {
     ...home,
     holdings: mapList(home.holdings),
     favorites: mapList(home.favorites),
     recent: mapList(home.recent),
-    groups: home.groups.map((g) => ({ ...g, stocks: mapList(g.stocks) })),
+    groups: groupsChanged ? groups : home.groups,
   };
+}
+
+// Deep-equal guard for payload state (detail / analysis / search): a
+// cache-hit re-read returns a fresh object with identical content, and
+// swapping it in re-rendered the whole detail page / search list for
+// zero visible change. Keep the previous identity when content matches.
+function keepIfSameJson<T>(previous: T | null, next: T): T {
+  if (previous === null) return next;
+  try {
+    return JSON.stringify(previous) === JSON.stringify(next)
+      ? previous
+      : next;
+  } catch {
+    return next;
+  }
 }
 
 export function App() {
@@ -921,6 +963,15 @@ export function App() {
     // realtime poll already keeps current.
     staleTime: 60 * 1000,
     refetchOnWindowFocus: false,
+    // Only data/error/loading flips may re-render App. Without this,
+    // every home refetch (manual 刷新行情 job landing, the server
+    // broadcast + local invalidation pair, a scheduled briefing save)
+    // flipped fetchStatus idle→fetching→idle and re-rendered the
+    // whole page twice around the data landing — the "点击刷新也会
+    // 刷新页面" flash. Structural sharing keeps unchanged slices
+    // (briefing, groups, rows) at the same identity, so a refetch
+    // whose content did not change now renders nothing at all.
+    notifyOnChangeProps: ["data", "error", "isLoading"],
   });
 
   // 新浪实时行情 codes: every stock on screen (holdings + watchlist
@@ -1022,6 +1073,10 @@ export function App() {
     queryFn: () => api.getJob({ jobId: pendingPriceJob as number }),
     enabled: pendingPriceJob !== null,
     refetchInterval: 3000,
+    refetchOnWindowFocus: false,
+    // Job polls must never re-render App on fetchStatus flips; only
+    // the pending→done/failed data transition matters.
+    notifyOnChangeProps: ["data"],
   });
   useEffect(() => {
     const job = priceJob.data;
@@ -1064,6 +1119,10 @@ export function App() {
     queryFn: () => api.getJob({ jobId: pendingBriefingJob as number }),
     enabled: pendingBriefingJob !== null,
     refetchInterval: 4000,
+    refetchOnWindowFocus: false,
+    // Job polls must never re-render App on fetchStatus flips; only
+    // the pending→done/failed data transition matters.
+    notifyOnChangeProps: ["data"],
   });
   useEffect(() => {
     const job = briefingJob.data;
@@ -1171,10 +1230,15 @@ export function App() {
       // Swap the temporary id for the real one everywhere it appears.
       queryClient.setQueryData<Home>(["home"], (old) => {
         if (!old) return old;
-        const swap = (s: HomeStock): HomeStock => ({
-          ...s,
-          groupIds: s.groupIds.map((id) => (id === args.tempId ? data.id : id)),
-        });
+        const swap = (s: HomeStock): HomeStock =>
+          s.groupIds.includes(args.tempId)
+            ? {
+                ...s,
+                groupIds: s.groupIds.map((id) =>
+                  id === args.tempId ? data.id : id,
+                ),
+              }
+            : s;
         return {
           ...old,
           holdings: old.holdings.map(swap),
@@ -1238,6 +1302,7 @@ export function App() {
       queryClient.setQueryData<Home>(["home"], (old) => {
         if (!old) return old;
         const strip = (s: HomeStock): HomeStock => {
+          if (!s.groupIds.includes(groupId)) return s;
           const groupIds = s.groupIds.filter((id) => id !== groupId);
           return { ...s, groupIds, isFavorite: groupIds.length > 0 };
         };
@@ -1403,6 +1468,10 @@ export function App() {
     queryFn: () => api.getJob({ jobId: pendingGroupBriefing?.jobId as number }),
     enabled: pendingGroupBriefing !== null,
     refetchInterval: 4000,
+    refetchOnWindowFocus: false,
+    // Job polls must never re-render App on fetchStatus flips; only
+    // the pending→done/failed data transition matters.
+    notifyOnChangeProps: ["data"],
   });
   useEffect(() => {
     const job = groupBriefingJob.data;
@@ -1434,7 +1503,7 @@ export function App() {
         setSearchNote(`搜索失败：${data.error ?? "取数任务失败"}，请重试。`);
         return;
       }
-      setSearchItems(data.items);
+      setSearchItems((prev) => keepIfSameJson(prev, data.items));
       setSearchNote(
         data.items.length === 0
           ? `没有找到与「${data.query}」匹配的 A 股，换个代码或名称试试。`
@@ -1453,6 +1522,10 @@ export function App() {
     queryFn: () => api.getJob({ jobId: pendingSearch?.jobId as number }),
     enabled: pendingSearch !== null,
     refetchInterval: 3000,
+    refetchOnWindowFocus: false,
+    // Job polls must never re-render App on fetchStatus flips; only
+    // the pending→done/failed data transition matters.
+    notifyOnChangeProps: ["data"],
   });
   useEffect(() => {
     const job = searchJob.data;
@@ -1476,7 +1549,8 @@ export function App() {
         detailCacheRef.current.set(args.ref.thscode, data.detail);
         // Only paint if this stock is still the open one.
         if (selectedRef.current?.thscode === args.ref.thscode) {
-          setDetailData(data.detail);
+          const detail = data.detail;
+          setDetailData((prev) => keepIfSameJson(prev, detail));
         }
       }
       if (data.status === "pending" && data.jobId) {
@@ -1499,6 +1573,10 @@ export function App() {
     queryFn: () => api.getJob({ jobId: pendingDetail?.jobId as number }),
     enabled: pendingDetail !== null,
     refetchInterval: 3000,
+    refetchOnWindowFocus: false,
+    // Job polls must never re-render App on fetchStatus flips; only
+    // the pending→done/failed data transition matters.
+    notifyOnChangeProps: ["data"],
   });
   useEffect(() => {
     const job = detailJob.data;
@@ -1521,7 +1599,8 @@ export function App() {
       if (data.analysis) {
         analysisCacheRef.current.set(args.ref.thscode, data.analysis);
         if (selectedRef.current?.thscode === args.ref.thscode) {
-          setAnalysisData(data.analysis);
+          const analysis = data.analysis;
+          setAnalysisData((prev) => keepIfSameJson(prev, analysis));
         }
       }
       if (data.status === "pending" && data.jobId) {
@@ -1542,6 +1621,10 @@ export function App() {
     queryFn: () => api.getJob({ jobId: pendingAnalysis?.jobId as number }),
     enabled: pendingAnalysis !== null,
     refetchInterval: 4000,
+    refetchOnWindowFocus: false,
+    // Job polls must never re-render App on fetchStatus flips; only
+    // the pending→done/failed data transition matters.
+    notifyOnChangeProps: ["data"],
   });
   useEffect(() => {
     const job = analysisJob.data;
@@ -1669,17 +1752,47 @@ export function App() {
   }, []);
 
   const groups = home.data?.groups ?? [];
+  // Identity-stable derivations: keyed on content, not on home.data
+  // identity. A price/briefing refetch replaces home.data but leaves
+  // membership, holdings and group names untouched; deriving fresh
+  // Map/Set/array identities from it re-rendered the detail page,
+  // group picker and search rows on every background update.
+  const membershipKey = useMemo(
+    () =>
+      (home.data?.groups ?? [])
+        .map((g) => `${g.id}:${g.stocks.map((st) => st.thscode).join(",")}`)
+        .join(";"),
+    [home.data],
+  );
   const memberGroupIds = useMemo(() => {
     const map = new Map<string, Set<number>>();
-    for (const group of home.data?.groups ?? []) {
-      for (const stock of group.stocks) {
-        const set = map.get(stock.thscode) ?? new Set<number>();
-        set.add(group.id);
-        map.set(stock.thscode, set);
+    for (const part of membershipKey.split(";")) {
+      if (!part) continue;
+      const [idText, codesText = ""] = part.split(":");
+      const id = Number(idText);
+      for (const code of codesText.split(",")) {
+        if (!code) continue;
+        const set = map.get(code) ?? new Set<number>();
+        set.add(id);
+        map.set(code, set);
       }
     }
     return map;
-  }, [home.data]);
+  }, [membershipKey]);
+  const groupSummariesKey = useMemo(
+    () =>
+      JSON.stringify(
+        (home.data?.groups ?? []).map((g) => [g.id, g.name] as const),
+      ),
+    [home.data],
+  );
+  const groupSummaries = useMemo(
+    () =>
+      (JSON.parse(groupSummariesKey) as [number, string][]).map(
+        ([id, name]) => ({ id, name }),
+      ),
+    [groupSummariesKey],
+  );
   const activeGroup =
     typeof activeTab === "number"
       ? (groups.find((g) => g.id === activeTab) ?? null)
@@ -1688,9 +1801,13 @@ export function App() {
     typeof activeTab === "number" && !activeGroup && home.data
       ? "holdings"
       : activeTab;
-  const holdingCodes = useMemo(
-    () => new Set((home.data?.holdings ?? []).map((s) => s.thscode)),
+  const holdingCodesKey = useMemo(
+    () => (home.data?.holdings ?? []).map((s) => s.thscode).join(","),
     [home.data],
+  );
+  const holdingCodes = useMemo(
+    () => new Set(holdingCodesKey ? holdingCodesKey.split(",") : []),
+    [holdingCodesKey],
   );
 
   function submitSearch(event: FormEvent) {
@@ -1736,12 +1853,16 @@ export function App() {
     createGroup.mutate({ name, tempId: -Date.now() });
   }
 
-  function switchTab(tab: TabKey) {
+  const switchTab = useCallback((tab: TabKey) => {
     setActiveTab(tab);
     setSelected(null);
     setPickerFor(null);
     scrollPageTo(0);
-  }
+  }, []);
+  const selectHomeTab = useCallback(
+    (key: string | number) => switchTab(key as TabKey),
+    [switchTab],
+  );
 
   // Detail is a full-page switch; going back keeps the tab the user came
   // from (activeTab is untouched while a stock is open) and restores the
@@ -1763,16 +1884,25 @@ export function App() {
     requestRealtimeRefetch();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const removeHolding = useCallback((stock: HomeStock) => {
-    toggleHolding.mutate(toRef(stock));
+  const removeHolding = useCallback((ref: StockRef) => {
+    toggleHolding.mutate(ref);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const generateHoldingsBriefing = useCallback(() => {
     generateBriefing.mutate();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const pickGroupForStock = useCallback((stock: HomeStock) => {
-    setPickerFor(toRef(stock));
+  const pickGroupForStock = useCallback((ref: StockRef) => {
+    setPickerFor(ref);
+  }, []);
+  const togglePickerForStock = useCallback(
+    (ref: StockRef) =>
+      setPickerFor((prev) => (prev?.thscode === ref.thscode ? null : ref)),
+    [],
+  );
+  const toggleHoldingRef = useCallback((ref: StockRef) => {
+    toggleHolding.mutate(ref);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const clearRecentList = useCallback(() => {
     clearRecent.mutate();
@@ -1780,9 +1910,9 @@ export function App() {
   }, []);
   const activeGroupId = activeGroup?.id ?? null;
   const removeGroupMember = useCallback(
-    (stock: HomeStock) => {
+    (ref: StockRef) => {
       if (activeGroupId !== null) {
-        toggleGroupMember.mutate({ groupId: activeGroupId, ref: toRef(stock) });
+        toggleGroupMember.mutate({ groupId: activeGroupId, ref });
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1806,15 +1936,32 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeGroupId]);
   const moveActiveGroupMember = useCallback(
-    (stock: HomeStock, direction: -1 | 1) => {
+    (thscode: string, direction: -1 | 1) => {
       if (activeGroupId !== null) {
-        moveGroupMember(activeGroupId, stock.thscode, direction);
+        moveGroupMember(activeGroupId, thscode, direction);
       }
     },
     // moveGroupMember reads the current groups from App state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [activeGroupId, groups],
   );
+  const togglePickerGroup = useCallback(
+    (groupId: number) => {
+      if (pickerFor) toggleGroupMember.mutate({ groupId, ref: pickerFor });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [pickerFor],
+  );
+  const createGroupAndAddPicker = useCallback(
+    (name: string) => {
+      if (pickerFor) {
+        createGroupAndAdd.mutate({ name, ref: pickerFor, tempId: -Date.now() });
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [pickerFor],
+  );
+  const closePicker = useCallback(() => setPickerFor(null), []);
   const toggleSelectedGroup = useCallback(
     (groupId: number) => {
       if (selected) toggleGroupMember.mutate({ groupId, ref: selected });
@@ -1964,63 +2111,21 @@ export function App() {
           {searchItems && searchItems.length > 0 && (
             <ul className="mt-2 max-h-[55vh] touch-pan-y divide-y divide-[var(--border)] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]">
               {searchItems.map((item) => (
-                <li key={item.thscode} className="flex items-center gap-1 pr-2">
-                  <TapButton
-                    ariaLabel={`查看 ${item.name} ${item.thscode}`}
-                    onTap={() => openStock(item)}
-                    className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left"
-                  >
-                    <span className="min-w-0">
-                      <span className="block truncate text-base font-medium">
-                        {item.name}
-                      </span>
-                      <span className="num block text-sm text-[var(--dim)]">
-                        {item.thscode}
-                        {item.assetType === "fund-etf" ? " · ETF" : ""}
-                        {item.listDate ? ` · 上市 ${item.listDate}` : ""}
-                      </span>
-                    </span>
-                    <span className="shrink-0 text-sm text-[var(--dim)]">
-                      {exchangeName(item.exchange)}
-                    </span>
-                  </TapButton>
-                  <TapButton
-                    ariaLabel={`选择自选组 ${item.name}`}
-                    onTap={() =>
-                      setPickerFor(
-                        pickerFor?.thscode === item.thscode ? null : item,
-                      )
-                    }
-                    className="flex w-[4.25rem] shrink-0 items-center justify-center rounded-full border border-[var(--border)] px-2 py-1 text-xs"
-                    style={{
-                      color: (memberGroupIds.get(item.thscode)?.size ?? 0) > 0
-                        ? "var(--gold)"
-                        : "var(--dim)",
-                    }}
-                  >
-                    {(memberGroupIds.get(item.thscode)?.size ?? 0) > 0
-                      ? "已自选"
-                      : "＋自选"}
-                  </TapButton>
-                  <TapButton
-                    ariaLabel={`${holdingCodes.has(item.thscode) ? "移出持仓" : "加入持仓"} ${item.name}`}
-                    onTap={() => toggleHolding.mutate(item)}
-                    className="flex w-[4.25rem] shrink-0 items-center justify-center rounded-full border border-[var(--border)] px-2 py-1 text-xs"
-                    style={{
-                      color: holdingCodes.has(item.thscode)
-                        ? "var(--accent)"
-                        : "var(--dim)",
-                    }}
-                  >
-                    {pendingHoldings.has(item.thscode) ? (
-                      <Spinner label="保存中" />
-                    ) : holdingCodes.has(item.thscode) ? (
-                      "已持仓"
-                    ) : (
-                      "＋持仓"
-                    )}
-                  </TapButton>
-                </li>
+                <SearchRow
+                  key={item.thscode}
+                  thscode={item.thscode}
+                  ticker={item.ticker}
+                  name={item.name}
+                  exchange={item.exchange}
+                  assetType={item.assetType}
+                  listDate={item.listDate}
+                  inWatchlist={(memberGroupIds.get(item.thscode)?.size ?? 0) > 0}
+                  isHolding={holdingCodes.has(item.thscode)}
+                  holdingPending={pendingHoldings.has(item.thscode)}
+                  onOpen={openStock}
+                  onPickGroup={togglePickerForStock}
+                  onToggleHolding={toggleHoldingRef}
+                />
               ))}
             </ul>
           )}
@@ -2032,7 +2137,8 @@ export function App() {
               compact
               label="持仓"
               active={effectiveTab === "holdings" && !selected}
-              onClick={() => switchTab("holdings")}
+              tabKey="holdings"
+              onSelect={selectHomeTab}
             />
             {groups.map((group) => (
               <TabButton
@@ -2040,14 +2146,16 @@ export function App() {
                 key={group.id}
                 label={group.name}
                 active={effectiveTab === group.id && !selected}
-                onClick={() => switchTab(group.id)}
+                tabKey={group.id}
+                onSelect={selectHomeTab}
               />
             ))}
             <TabButton
               compact
               label="最近查询"
               active={effectiveTab === "recent" && !selected}
-              onClick={() => switchTab("recent")}
+              tabKey="recent"
+              onSelect={selectHomeTab}
             />
             <button
               type="button"
@@ -2203,18 +2311,14 @@ export function App() {
         {pickerFor && !selected && (
           <GroupPicker
             stock={pickerFor}
-            groups={groups}
-            memberIds={memberGroupIds.get(pickerFor.thscode) ?? new Set()}
+            groups={groupSummaries}
+            memberIds={memberGroupIds.get(pickerFor.thscode) ?? EMPTY_ID_SET}
             error={createGroupError}
             creating={createGroupAndAdd.isPending}
             pendingToggles={pendingToggles}
-            onToggle={(groupId) =>
-              toggleGroupMember.mutate({ groupId, ref: pickerFor })
-            }
-            onCreateAndAdd={(name) =>
-              createGroupAndAdd.mutate({ name, ref: pickerFor, tempId: -Date.now() })
-            }
-            onClose={() => setPickerFor(null)}
+            onToggle={togglePickerGroup}
+            onCreateAndAdd={createGroupAndAddPicker}
+            onClose={closePicker}
           />
         )}
 
@@ -2233,7 +2337,7 @@ export function App() {
                   ? `刷新失败：${detailError}，下方是上次的数据。`
                   : undefined
             }
-            groups={groups}
+            groups={groupSummaries}
             memberIds={memberGroupIds.get(selected.thscode) ?? EMPTY_ID_SET}
             pickerError={createGroupError}
             creatingGroup={createGroupAndAdd.isPending}
@@ -2413,10 +2517,14 @@ function toRef(stock: HomeStock): StockRef {
   };
 }
 
-function TabButton(props: {
+// Memoized on primitive props + a stable onSelect(tabKey): an App
+// re-render (typing, a background home refetch) must not repaint the
+// tab row. Inline onClick closures defeated memo before.
+const TabButton = memo(function TabButton(props: {
   label: string;
   active: boolean;
-  onClick: () => void;
+  tabKey: string | number;
+  onSelect: (key: string | number) => void;
   // Home 持仓/自选/最近查询 row only; detail tabs keep the roomier size.
   // Compact still clears the 32px min-height tap floor in theme.css.
   compact?: boolean;
@@ -2426,7 +2534,7 @@ function TabButton(props: {
       type="button"
       aria-label={`切换到${props.label}`}
       aria-pressed={props.active}
-      onClick={props.onClick}
+      onClick={() => props.onSelect(props.tabKey)}
       className={
         props.compact
           ? "shrink-0 rounded-full px-3 py-1.5 text-[13px] font-medium leading-[18px]"
@@ -2445,13 +2553,13 @@ function TabButton(props: {
       {props.label}
     </button>
   );
-}
+});
 
 // Pick which watchlist groups a stock belongs to; can also create a group
 // on the spot and add the stock to it.
-function GroupPicker(props: {
+const GroupPicker = memo(function GroupPicker(props: {
   stock: StockRef;
-  groups: WatchlistGroup[];
+  groups: { id: number; name: string }[];
   memberIds: Set<number>;
   error: string;
   creating: boolean;
@@ -2564,14 +2672,266 @@ function GroupPicker(props: {
       )}
     </section>
   );
+});
+
+// ---- memoized stock rows ----
+// Every list row takes primitive props + stable callbacks, never the
+// stock object. A home refetch (manual 刷新行情 landing, scheduled
+// briefing save, valuation snapshot) replaces every stock object whose
+// favUpdatedAt moved; object-identity props re-rendered all rows at
+// once — the whole list repainted and read as a page refresh. Now a
+// row re-renders only when its own name/tier/fallback price changed,
+// and the realtime cell inside still updates itself per poll.
+interface StockRowProps {
+  thscode: string;
+  ticker: string;
+  name: string;
+  exchange: string | null;
+  assetType: string;
+  tier: HomeStock["valuationTier"];
+  tierSource: HomeStock["valuationTierSource"];
+  favLastPrice: number | null;
+  favChangePct: number | null;
 }
+
+function rowRef(props: StockRowProps): StockRef {
+  return {
+    thscode: props.thscode,
+    ticker: props.ticker,
+    name: props.name,
+    exchange: props.exchange,
+    assetType: props.assetType,
+  };
+}
+
+const HoldingsRow = memo(function HoldingsRow(
+  props: StockRowProps & {
+    open: boolean;
+    onOpen: (ref: StockRef) => void;
+    onRemove: (ref: StockRef) => void;
+    onOpenChange: (thscode: string, open: boolean) => void;
+  },
+) {
+  return (
+    <SwipeDeleteRow
+      open={props.open}
+      onOpenChange={(open) => props.onOpenChange(props.thscode, open)}
+      deleteAriaLabel={`移出持仓 ${props.name}`}
+      confirmAriaLabel={`确认移出持仓 ${props.name}`}
+      onDelete={() => props.onRemove(rowRef(props))}
+    >
+      <TapButton
+        ariaLabel={`查看持仓 ${props.name} ${props.thscode} 的分析${props.tier ? `，估值${props.tier}` : ""}`}
+        onTap={() => props.onOpen(rowRef(props))}
+        className="flex min-h-[68px] min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
+      >
+        <span className="min-w-0">
+          <span className="flex items-center gap-1.5">
+            <span className="truncate text-base font-medium">{props.name}</span>
+            <ListTierBadge tier={props.tier} source={props.tierSource} />
+          </span>
+          <span className="num block text-sm text-[var(--dim)]">
+            {props.thscode}
+            {props.assetType === "fund-etf" ? " · ETF" : ""}
+          </span>
+        </span>
+        <LivePrice
+          thscode={props.thscode}
+          fallbackPrice={props.favLastPrice}
+          fallbackChangePct={props.favChangePct}
+        />
+      </TapButton>
+    </SwipeDeleteRow>
+  );
+});
+
+const GroupMemberRow = memo(function GroupMemberRow(
+  props: StockRowProps & {
+    groupName: string;
+    open: boolean;
+    sorting: boolean;
+    isFirst: boolean;
+    isLast: boolean;
+    onOpen: (ref: StockRef) => void;
+    onRemove: (ref: StockRef) => void;
+    onOpenChange: (thscode: string, open: boolean) => void;
+    onMove: (thscode: string, direction: -1 | 1) => void;
+  },
+) {
+  return (
+    <SwipeDeleteRow
+      open={props.open}
+      onOpenChange={(open) => props.onOpenChange(props.thscode, open)}
+      deleteAriaLabel={`把 ${props.name} 移出自选组 ${props.groupName}`}
+      confirmAriaLabel={`确认把 ${props.name} 移出自选组 ${props.groupName}`}
+      onDelete={() => props.onRemove(rowRef(props))}
+      disabled={props.sorting}
+    >
+      <TapButton
+        ariaLabel={`查看 ${props.name} ${props.thscode} 的分析${props.tier ? `，估值${props.tier}` : ""}`}
+        onTap={() => {
+          if (!props.sorting) props.onOpen(rowRef(props));
+        }}
+        className="flex min-h-[68px] min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
+      >
+        <span className="min-w-0">
+          <span className="flex items-center gap-1.5">
+            <span className="truncate text-base font-medium">{props.name}</span>
+            <ListTierBadge tier={props.tier} source={props.tierSource} />
+          </span>
+          <span className="num block text-sm text-[var(--dim)]">
+            {props.thscode}
+            {props.assetType === "fund-etf" ? " · ETF" : ""}
+          </span>
+        </span>
+        <LivePrice
+          thscode={props.thscode}
+          fallbackPrice={props.favLastPrice}
+          fallbackChangePct={props.favChangePct}
+        />
+      </TapButton>
+      {props.sorting && (
+        <span className="flex shrink-0 gap-1">
+          <TapButton
+            ariaLabel={`在自选组 ${props.groupName} 中上移 ${props.name}`}
+            disabled={props.isFirst}
+            onTap={() => props.onMove(props.thscode, -1)}
+            className="rounded-full border border-[var(--border)] px-3 py-2 text-sm disabled:opacity-35"
+          >
+            ↑
+          </TapButton>
+          <TapButton
+            ariaLabel={`在自选组 ${props.groupName} 中下移 ${props.name}`}
+            disabled={props.isLast}
+            onTap={() => props.onMove(props.thscode, 1)}
+            className="rounded-full border border-[var(--border)] px-3 py-2 text-sm disabled:opacity-35"
+          >
+            ↓
+          </TapButton>
+        </span>
+      )}
+    </SwipeDeleteRow>
+  );
+});
+
+const RecentRow = memo(function RecentRow(
+  props: StockRowProps & {
+    inWatchlist: boolean;
+    showPrice: boolean;
+    onOpen: (ref: StockRef) => void;
+    onPickGroup: (ref: StockRef) => void;
+  },
+) {
+  return (
+    <li className="flex items-center gap-1 pr-2">
+      <TapButton
+        ariaLabel={`查看 ${props.name} ${props.thscode}`}
+        onTap={() => props.onOpen(rowRef(props))}
+        className="flex min-h-[68px] min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
+      >
+        <span className="min-w-0">
+          <span className="block truncate text-base font-medium">
+            {props.name}
+          </span>
+          <span className="num block text-sm text-[var(--dim)]">
+            {props.thscode}
+          </span>
+        </span>
+        {props.showPrice && (
+          <LivePrice
+            thscode={props.thscode}
+            fallbackPrice={props.favLastPrice}
+            fallbackChangePct={props.favChangePct}
+            pctClassName="num block text-sm"
+          />
+        )}
+      </TapButton>
+      <TapButton
+        ariaLabel={`选择自选组 ${props.name}`}
+        onTap={() => props.onPickGroup(rowRef(props))}
+        className="flex w-[4.25rem] shrink-0 items-center justify-center rounded-full border border-[var(--border)] px-2 py-1 text-xs"
+        style={{ color: props.inWatchlist ? "var(--gold)" : "var(--dim)" }}
+      >
+        {props.inWatchlist ? "已自选" : "＋自选"}
+      </TapButton>
+    </li>
+  );
+});
+
+const SearchRow = memo(function SearchRow(props: {
+  thscode: string;
+  ticker: string;
+  name: string;
+  exchange: string | null;
+  assetType: string;
+  listDate: string | null;
+  inWatchlist: boolean;
+  isHolding: boolean;
+  holdingPending: boolean;
+  onOpen: (ref: StockRef) => void;
+  onPickGroup: (ref: StockRef) => void;
+  onToggleHolding: (ref: StockRef) => void;
+}) {
+  const ref: StockRef = {
+    thscode: props.thscode,
+    ticker: props.ticker,
+    name: props.name,
+    exchange: props.exchange,
+    assetType: props.assetType,
+  };
+  return (
+    <li className="flex items-center gap-1 pr-2">
+      <TapButton
+        ariaLabel={`查看 ${props.name} ${props.thscode}`}
+        onTap={() => props.onOpen(ref)}
+        className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left"
+      >
+        <span className="min-w-0">
+          <span className="block truncate text-base font-medium">
+            {props.name}
+          </span>
+          <span className="num block text-sm text-[var(--dim)]">
+            {props.thscode}
+            {props.assetType === "fund-etf" ? " · ETF" : ""}
+            {props.listDate ? ` · 上市 ${props.listDate}` : ""}
+          </span>
+        </span>
+        <span className="shrink-0 text-sm text-[var(--dim)]">
+          {exchangeName(props.exchange)}
+        </span>
+      </TapButton>
+      <TapButton
+        ariaLabel={`选择自选组 ${props.name}`}
+        onTap={() => props.onPickGroup(ref)}
+        className="flex w-[4.25rem] shrink-0 items-center justify-center rounded-full border border-[var(--border)] px-2 py-1 text-xs"
+        style={{ color: props.inWatchlist ? "var(--gold)" : "var(--dim)" }}
+      >
+        {props.inWatchlist ? "已自选" : "＋自选"}
+      </TapButton>
+      <TapButton
+        ariaLabel={`${props.isHolding ? "移出持仓" : "加入持仓"} ${props.name}`}
+        onTap={() => props.onToggleHolding(ref)}
+        className="flex w-[4.25rem] shrink-0 items-center justify-center rounded-full border border-[var(--border)] px-2 py-1 text-xs"
+        style={{ color: props.isHolding ? "var(--accent)" : "var(--dim)" }}
+      >
+        {props.holdingPending ? (
+          <Spinner label="保存中" />
+        ) : props.isHolding ? (
+          "已持仓"
+        ) : (
+          "＋持仓"
+        )}
+      </TapButton>
+    </li>
+  );
+});
 
 const GroupPanel = memo(function GroupPanel(props: {
   group: WatchlistGroup;
   refreshing: boolean;
   onRefresh: () => void;
   onOpen: (ref: StockRef) => void;
-  onRemoveMember: (stock: HomeStock) => void;
+  onRemoveMember: (ref: StockRef) => void;
   onRename: (name: string) => void;
   renaming: boolean;
   onDelete: () => void;
@@ -2580,7 +2940,7 @@ const GroupPanel = memo(function GroupPanel(props: {
   briefingGenerating: boolean;
   briefingError: string | null;
   onGenerateBriefing: () => void;
-  onMoveMember: (stock: HomeStock, direction: -1 | 1) => void;
+  onMoveMember: (thscode: string, direction: -1 | 1) => void;
 }) {
   const { group } = props;
   const [sorting, setSorting] = useState(false);
@@ -2590,6 +2950,11 @@ const GroupPanel = memo(function GroupPanel(props: {
   const [confirmDelete, setConfirmDelete] = useState(false);
   // Which member row is swiped open (one at a time).
   const [openSwipeCode, setOpenSwipeCode] = useState<string | null>(null);
+  const handleSwipeOpenChange = useCallback(
+    (thscode: string, open: boolean) =>
+      setOpenSwipeCode(open ? thscode : null),
+    [],
+  );
   const updatedAt = group.stocks
     .map((s) => s.favUpdatedAt)
     .filter((t): t is string => t !== null)
@@ -2757,59 +3122,27 @@ const GroupPanel = memo(function GroupPanel(props: {
         ) : (
           <ul className="mt-3 divide-y divide-[var(--border)] overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
             {group.stocks.map((stock, index) => (
-              <SwipeDeleteRow
+              <GroupMemberRow
                 key={stock.thscode}
+                thscode={stock.thscode}
+                ticker={stock.ticker}
+                name={stock.name}
+                exchange={stock.exchange}
+                assetType={stock.assetType}
+                tier={stock.valuationTier}
+                tierSource={stock.valuationTierSource}
+                favLastPrice={stock.favLastPrice}
+                favChangePct={stock.favChangePct}
+                groupName={group.name}
                 open={openSwipeCode === stock.thscode}
-                onOpenChange={(open) =>
-                  setOpenSwipeCode(open ? stock.thscode : null)
-                }
-                deleteAriaLabel={`把 ${stock.name} 移出自选组 ${group.name}`}
-                confirmAriaLabel={`确认把 ${stock.name} 移出自选组 ${group.name}`}
-                onDelete={() => props.onRemoveMember(stock)}
-                disabled={sorting}
-              >
-                <TapButton
-                  ariaLabel={`查看 ${stock.name} ${stock.thscode} 的分析${stock.valuationTier ? `，估值${stock.valuationTier}` : ""}`}
-                  onTap={() => {
-                    if (!sorting) props.onOpen(toRef(stock));
-                  }}
-                  className="flex min-h-[68px] min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
-                >
-                  <span className="min-w-0">
-                    <span className="flex items-center gap-1.5">
-                      <span className="truncate text-base font-medium">
-                        {stock.name}
-                      </span>
-                      <ListTierBadge stock={stock} />
-                    </span>
-                    <span className="num block text-sm text-[var(--dim)]">
-                      {stock.thscode}
-                      {stock.assetType === "fund-etf" ? " · ETF" : ""}
-                    </span>
-                  </span>
-                  <LivePrice stock={stock} />
-                </TapButton>
-                {sorting && (
-                  <span className="flex shrink-0 gap-1">
-                    <TapButton
-                      ariaLabel={`在自选组 ${group.name} 中上移 ${stock.name}`}
-                      disabled={index === 0}
-                      onTap={() => props.onMoveMember(stock, -1)}
-                      className="rounded-full border border-[var(--border)] px-3 py-2 text-sm disabled:opacity-35"
-                    >
-                      ↑
-                    </TapButton>
-                    <TapButton
-                      ariaLabel={`在自选组 ${group.name} 中下移 ${stock.name}`}
-                      disabled={index === group.stocks.length - 1}
-                      onTap={() => props.onMoveMember(stock, 1)}
-                      className="rounded-full border border-[var(--border)] px-3 py-2 text-sm disabled:opacity-35"
-                    >
-                      ↓
-                    </TapButton>
-                  </span>
-                )}
-              </SwipeDeleteRow>
+                sorting={sorting}
+                isFirst={index === 0}
+                isLast={index === group.stocks.length - 1}
+                onOpen={props.onOpen}
+                onRemove={props.onRemoveMember}
+                onOpenChange={handleSwipeOpenChange}
+                onMove={props.onMoveMember}
+              />
             ))}
           </ul>
         )}
@@ -2852,10 +3185,15 @@ const HoldingsSection = memo(function HoldingsSection(props: {
   refreshing: boolean;
   onRefresh: () => void;
   onOpen: (ref: StockRef) => void;
-  onRemove: (stock: HomeStock) => void;
+  onRemove: (ref: StockRef) => void;
 }) {
   // Which holding row is swiped open (one at a time).
   const [openSwipeCode, setOpenSwipeCode] = useState<string | null>(null);
+  const handleSwipeOpenChange = useCallback(
+    (thscode: string, open: boolean) =>
+      setOpenSwipeCode(open ? thscode : null),
+    [],
+  );
   const updatedAt = props.holdings
     .map((h) => h.favUpdatedAt)
     .filter((t): t is string => t !== null)
@@ -2897,36 +3235,22 @@ const HoldingsSection = memo(function HoldingsSection(props: {
       ) : (
         <ul className="mt-3 divide-y divide-[var(--border)] overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
           {props.holdings.map((stock) => (
-            <SwipeDeleteRow
+            <HoldingsRow
               key={stock.thscode}
+              thscode={stock.thscode}
+              ticker={stock.ticker}
+              name={stock.name}
+              exchange={stock.exchange}
+              assetType={stock.assetType}
+              tier={stock.valuationTier}
+              tierSource={stock.valuationTierSource}
+              favLastPrice={stock.favLastPrice}
+              favChangePct={stock.favChangePct}
               open={openSwipeCode === stock.thscode}
-              onOpenChange={(open) =>
-                setOpenSwipeCode(open ? stock.thscode : null)
-              }
-              deleteAriaLabel={`移出持仓 ${stock.name}`}
-              confirmAriaLabel={`确认移出持仓 ${stock.name}`}
-              onDelete={() => props.onRemove(stock)}
-            >
-              <TapButton
-                ariaLabel={`查看持仓 ${stock.name} ${stock.thscode} 的分析${stock.valuationTier ? `，估值${stock.valuationTier}` : ""}`}
-                onTap={() => props.onOpen(toRef(stock))}
-                className="flex min-h-[68px] min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
-              >
-                <span className="min-w-0">
-                  <span className="flex items-center gap-1.5">
-                    <span className="truncate text-base font-medium">
-                      {stock.name}
-                    </span>
-                    <ListTierBadge stock={stock} />
-                  </span>
-                  <span className="num block text-sm text-[var(--dim)]">
-                    {stock.thscode}
-                    {stock.assetType === "fund-etf" ? " · ETF" : ""}
-                  </span>
-                </span>
-                <LivePrice stock={stock} />
-              </TapButton>
-            </SwipeDeleteRow>
+              onOpen={props.onOpen}
+              onRemove={props.onRemove}
+              onOpenChange={handleSwipeOpenChange}
+            />
           ))}
         </ul>
       )}
@@ -3024,7 +3348,7 @@ const BriefingSection = memo(function BriefingSection(props: {
 
 // Briefing body: three sections （市场研判 / 重要资讯 / 持仓动向）; render
 // section heading lines bold, keep the rest as readable paragraphs.
-function BriefingBody({ body }: { body: string }) {
+const BriefingBody = memo(function BriefingBody({ body }: { body: string }) {
   const lines = body.split("\n");
   return (
     <div className="pt-3 text-base leading-relaxed">
@@ -3048,7 +3372,7 @@ function BriefingBody({ body }: { body: string }) {
       })}
     </div>
   );
-}
+});
 
 // 热门板块涨跌， below the pre-market briefing: A股热门板块涨跌 （同花顺
 // 概念/行业指数） / 美股板块涨跌 (Yahoo Finance 主题/板块 ETF 代理）,
@@ -3134,6 +3458,7 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
     queryFn: () => api.getJob({ jobId: pendingJob as number }),
     enabled: pendingJob !== null,
     refetchInterval: 3000,
+    refetchOnWindowFocus: false,
     // Same isolation as the boards query: the 3-second job poll must
     // not re-render the section on every fetchStatus flip while a
     // refresh runs (~a minute of whole-grid repaints). Only the
@@ -3642,7 +3967,7 @@ const StockList = memo(function StockList(props: {
   stocks: HomeStock[];
   showPrice: boolean;
   onOpen: (ref: StockRef) => void;
-  onPickGroup: (stock: HomeStock) => void;
+  onPickGroup: (ref: StockRef) => void;
   onClear?: () => void;
   clearing?: boolean;
 }) {
@@ -3668,43 +3993,24 @@ const StockList = memo(function StockList(props: {
         </p>
       ) : (
         <ul className="mt-3 divide-y divide-[var(--border)] rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
-          {props.stocks.map((stock) => {
-            const inWatchlist = stock.groupIds.length > 0;
-            return (
-              <li key={stock.thscode} className="flex items-center gap-1 pr-2">
-                <TapButton
-                  ariaLabel={`查看 ${stock.name} ${stock.thscode}`}
-                  onTap={() => props.onOpen(toRef(stock))}
-                  className="flex min-h-[68px] min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left"
-                >
-                  <span className="min-w-0">
-                    <span className="block truncate text-base font-medium">
-                      {stock.name}
-                    </span>
-                    <span className="num block text-sm text-[var(--dim)]">
-                      {stock.thscode}
-                    </span>
-                  </span>
-                  {props.showPrice && (
-                    <LivePrice
-                      stock={stock}
-                      pctClassName="num block text-sm"
-                    />
-                  )}
-                </TapButton>
-                <TapButton
-                  ariaLabel={`选择自选组 ${stock.name}`}
-                  onTap={() => props.onPickGroup(stock)}
-                  className="flex w-[4.25rem] shrink-0 items-center justify-center rounded-full border border-[var(--border)] px-2 py-1 text-xs"
-                  style={{
-                    color: inWatchlist ? "var(--gold)" : "var(--dim)",
-                  }}
-                >
-                  {inWatchlist ? "已自选" : "＋自选"}
-                </TapButton>
-              </li>
-            );
-          })}
+          {props.stocks.map((stock) => (
+            <RecentRow
+              key={stock.thscode}
+              thscode={stock.thscode}
+              ticker={stock.ticker}
+              name={stock.name}
+              exchange={stock.exchange}
+              assetType={stock.assetType}
+              tier={stock.valuationTier}
+              tierSource={stock.valuationTierSource}
+              favLastPrice={stock.favLastPrice}
+              favChangePct={stock.favChangePct}
+              inWatchlist={stock.groupIds.length > 0}
+              showPrice={props.showPrice}
+              onOpen={props.onOpen}
+              onPickGroup={props.onPickGroup}
+            />
+          ))}
         </ul>
       )}
       {props.showPrice && props.stocks.length > 0 && (
@@ -3796,7 +4102,7 @@ const DetailView = memo(function DetailView(props: {
   isLoading: boolean;
   error: Error | null;
   notice?: string;
-  groups: WatchlistGroup[];
+  groups: { id: number; name: string }[];
   memberIds: Set<number>;
   pickerError: string;
   creatingGroup: boolean;
@@ -3821,14 +4127,26 @@ const DetailView = memo(function DetailView(props: {
     setDetailTab(loadDetailTab(refStock.thscode));
     setPickerOpen(false);
   }, [refStock.thscode]);
-  function switchDetailTab(tab: DetailTab) {
-    setDetailTab(tab);
-    try {
-      sessionStorage.setItem(`ge-gu-detail-tab:${refStock.thscode}`, tab);
-    } catch {
-      // In-memory state still switches the tab.
-    }
-  }
+  const switchDetailTab = useCallback(
+    (tab: DetailTab) => {
+      setDetailTab(tab);
+      try {
+        sessionStorage.setItem(`ge-gu-detail-tab:${refStock.thscode}`, tab);
+      } catch {
+        // In-memory state still switches the tab.
+      }
+    },
+    [refStock.thscode],
+  );
+  const selectDetailTab = useCallback(
+    (key: string | number) => switchDetailTab(key as DetailTab),
+    [switchDetailTab],
+  );
+  const openAnalysisTab = useCallback(
+    () => switchDetailTab("analysis"),
+    [switchDetailTab],
+  );
+  const closeDetailPicker = useCallback(() => setPickerOpen(false), []);
   const snap = detail?.snapshot.item ?? null;
   const headerJudgment =
     detail && refStock.assetType !== "fund-etf"
@@ -3910,7 +4228,7 @@ const DetailView = memo(function DetailView(props: {
           <button
             type="button"
             aria-label="查看风险分析"
-            onClick={() => switchDetailTab("analysis")}
+            onClick={openAnalysisTab}
             className="rounded-full px-2.5 py-1 text-xs font-bold"
             style={{ color: "var(--risk)", backgroundColor: "var(--risk-bg)" }}
           >
@@ -3929,7 +4247,7 @@ const DetailView = memo(function DetailView(props: {
           pendingToggles={props.pendingToggles}
           onToggle={props.onToggleGroup}
           onCreateAndAdd={props.onCreateGroupAndAdd}
-          onClose={() => setPickerOpen(false)}
+          onClose={closeDetailPicker}
         />
       )}
 
@@ -4000,7 +4318,8 @@ const DetailView = memo(function DetailView(props: {
                 key={tab.key}
                 label={tab.label}
                 active={detailTab === tab.key}
-                onClick={() => switchDetailTab(tab.key)}
+                tabKey={tab.key}
+                onSelect={selectDetailTab}
               />
             ))}
           </nav>
@@ -4053,7 +4372,7 @@ const DetailView = memo(function DetailView(props: {
             loading={props.analysisLoading}
             error={props.analysisError}
             onRefresh={props.onRefreshAnalysis}
-            onOpenAnalysis={() => switchDetailTab("analysis")}
+            onOpenAnalysis={openAnalysisTab}
           />
           </>
           )}
@@ -4206,7 +4525,7 @@ const TIER_STYLE: Record<ValuationTier, { color: string; bg: string }> = {
   不适用: { color: "var(--dim)", bg: "var(--surface-alt)" },
 };
 
-function TierBadge(props: {
+const TierBadge = memo(function TierBadge(props: {
   tier: ValuationTier | null;
   big?: boolean;
   small?: boolean;
@@ -4228,7 +4547,7 @@ function TierBadge(props: {
       {props.tier ?? "暂无法判断"}
     </span>
   );
-}
+});
 
 // Small tier badge next to the stock name in the holdings / watchlist
 // lists. The tier itself is computed server-side (analysis tier when a
@@ -4238,8 +4557,11 @@ function TierBadge(props: {
 // lands. Preliminary badges carry a 「初」 mark; no tier yet (snapshot
 // not fetched, or PE not meaningful) shows nothing rather than a
 // placeholder that would shift the row.
-function ListTierBadge(props: { stock: HomeStock }) {
-  const { valuationTier: tier, valuationTierSource: source } = props.stock;
+const ListTierBadge = memo(function ListTierBadge(props: {
+  tier: HomeStock["valuationTier"];
+  source: HomeStock["valuationTierSource"];
+}) {
+  const { tier, source } = props;
   if (!tier) return null;
   const style = TIER_STYLE[tier];
   const label =
@@ -4262,7 +4584,7 @@ function ListTierBadge(props: { stock: HomeStock }) {
       )}
     </span>
   );
-}
+});
 
 interface TierJudgment {
   tier: ValuationTier | null;
@@ -4378,7 +4700,7 @@ function preliminaryJudgment(detail: Detail): TierJudgment | null {
   };
 }
 
-function ValuationTierBanner(props: {
+const ValuationTierBanner = memo(function ValuationTierBanner(props: {
   detail: Detail;
   analysis: Analysis | null;
   analysisLoading: boolean;
@@ -4414,7 +4736,7 @@ function ValuationTierBanner(props: {
       </div>
     </div>
   );
-}
+});
 
 // ---- 稳健推荐与依据 (conservative recommendation + basis) ----
 // Graded server-side from real technical indicators (MACD / Bollinger
@@ -4448,7 +4770,7 @@ const BASIS_STATUS_STYLE: Record<
   未知: { color: "var(--tier-high)", bg: "var(--tier-high-bg)" },
 };
 
-function RecommendationSection(props: {
+const RecommendationSection = memo(function RecommendationSection(props: {
   detail: Detail;
   loading: boolean;
   analysisLoading: boolean;
@@ -4586,7 +4908,7 @@ function RecommendationSection(props: {
       )}
     </Section>
   );
-}
+});
 
 // ---- company profile: fair value / sector & peers / shareholders /
 // main business. Structured fields from the Muse analysis (profile);
@@ -4601,7 +4923,7 @@ function rangeText(low: number | null, high: number | null, unit: string): strin
   return `${fmtRatio(low)}–${fmtRatio(high)}${unit}`;
 }
 
-function FairValueBlock(props: {
+const FairValueBlock = memo(function FairValueBlock(props: {
   analysis: Analysis | null;
   analysisLoading: boolean;
 }) {
@@ -4806,7 +5128,7 @@ function FairValueBlock(props: {
       </p>
     </div>
   );
-}
+});
 
 function ProfileSourceLine(props: { source: string; asOf: string }) {
   if (!props.source && !props.asOf) return null;
@@ -4819,7 +5141,7 @@ function ProfileSourceLine(props: { source: string; asOf: string }) {
   );
 }
 
-function ProfileSections(props: {
+const ProfileSections = memo(function ProfileSections(props: {
   part: "sector" | "company";
   refStock: StockRef;
   detail: Detail;
@@ -5100,7 +5422,7 @@ function ProfileSections(props: {
       )}
     </>
   );
-}
+});
 
 function fmtHolderCount(value: number | null | undefined): string {
   if (value === null || value === undefined) return "--";
@@ -5110,7 +5432,7 @@ function fmtHolderCount(value: number | null | undefined): string {
 
 // One-line conclusion on the overview tab; the full text lives on the
 // analysis tab so the overview stays scannable.
-function VerdictCard(props: {
+const VerdictCard = memo(function VerdictCard(props: {
   analysis: Analysis | null;
   loading: boolean;
   error: string | null;
@@ -5191,9 +5513,9 @@ function VerdictCard(props: {
       )}
     </section>
   );
-}
+});
 
-function AnalysisSection(props: {
+const AnalysisSection = memo(function AnalysisSection(props: {
   analysis: Analysis | null;
   loading: boolean;
   error: string | null;
@@ -5452,7 +5774,7 @@ function AnalysisSection(props: {
       )}
     </section>
   );
-}
+});
 
 function Section(props: { title: string; subtitle?: string; children: ReactNode }) {
   return (
@@ -5484,7 +5806,7 @@ function SectionError({ title, error }: { title: string; error: string }) {
   );
 }
 
-function Metric(props: {
+const Metric = memo(function Metric(props: {
   label: string;
   value: string;
   big?: boolean;
@@ -5500,11 +5822,11 @@ function Metric(props: {
       </dd>
     </div>
   );
-}
+});
 
 type Bar = Detail["history"]["bars"][number];
 
-function PriceChart({ bars }: { bars: Bar[] }) {
+const PriceChart = memo(function PriceChart({ bars }: { bars: Bar[] }) {
   const points = useMemo(
     () =>
       bars.filter(
@@ -5623,7 +5945,7 @@ function PriceChart({ bars }: { bars: Bar[] }) {
       </p>
     </div>
   );
-}
+});
 
 const ABILITY_NAMES: Record<string, string> = {
   growth: "成长能力",
@@ -5685,7 +6007,7 @@ const SUMMARY_IDS: { label: string; ids: string[] }[] = [
   { label: "资产负债率", ids: ["assets_debt_ratio"] },
 ];
 
-function FinancialView({ detail }: { detail: Detail }) {
+const FinancialView = memo(function FinancialView({ detail }: { detail: Detail }) {
   const flat = new Map<string, string | null>();
   for (const ability of detail.financial.abilities) {
     for (const indicator of ability.indicators) {
@@ -5743,7 +6065,7 @@ function FinancialView({ detail }: { detail: Detail }) {
       </p>
     </div>
   );
-}
+});
 
 // ---- formatting ----
 
