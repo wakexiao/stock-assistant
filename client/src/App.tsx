@@ -456,11 +456,17 @@ function shareStockList(
 }
 
 function groupVisibleFingerprint(g: WatchlistGroup): string {
+  // latestBriefing deliberately excluded (pass 13): the group briefing
+  // card owns its own query + persisted cache seed, so a group
+  // briefing landing must not replace the group slice — under a
+  // full-broadcast invalidation the home refetch carried the new
+  // briefing in this slice and re-rendered App + GroupPanel behind
+  // the card. The seed in the home payload only matters on the very
+  // first load, before any sharing happens.
   return JSON.stringify({
     id: g.id,
     name: g.name,
     stocks: g.stocks.map((s) => stockVisibleFingerprint(s)),
-    latestBriefing: g.latestBriefing,
   });
 }
 
@@ -488,11 +494,8 @@ function shareGroups(
     return {
       ...g,
       stocks: shareStockList(old.stocks, g.stocks),
-      latestBriefing:
-        JSON.stringify(old.latestBriefing) ===
-        JSON.stringify(g.latestBriefing)
-          ? old.latestBriefing
-          : g.latestBriefing,
+      // Keep the previous seed (pass 13, see groupVisibleFingerprint).
+      latestBriefing: old.latestBriefing,
     };
   });
 }
@@ -511,18 +514,22 @@ function shareHomeData(oldData: unknown, newData: unknown): unknown {
   const favorites = shareStockList(oldHome.favorites, newHome.favorites);
   const recent = shareStockList(oldHome.recent, newHome.recent);
   const groups = shareGroups(oldHome.groups, newHome.groups);
-  const latestBriefing =
-    JSON.stringify(oldHome.latestBriefing) ===
-    JSON.stringify(newHome.latestBriefing)
-      ? oldHome.latestBriefing
-      : newHome.latestBriefing;
+  // Pass 13 （盘前简报生成数据后还是会刷新一下， on 防闪12): the briefing
+  // slices are stripped from home identity entirely. saveBriefing
+  // invalidates only ["briefing"], but the background-task completion
+  // broadcast can still refetch every open query; that home refetch
+  // carried the new latestBriefing + briefingCount, replaced
+  // home.data identity and re-rendered the whole App tree in the same
+  // moment the card swapped text. The card's own query is
+  // authoritative after first load and its persisted cache seed wins
+  // over this payload's seed on remount, so keeping the previous
+  // briefing seed here loses nothing and makes a briefing landing
+  // render literally nothing outside the card.
   if (
     holdings === oldHome.holdings &&
     favorites === oldHome.favorites &&
     recent === oldHome.recent &&
-    groups === oldHome.groups &&
-    latestBriefing === oldHome.latestBriefing &&
-    newHome.briefingCount === oldHome.briefingCount
+    groups === oldHome.groups
   ) {
     return oldHome;
   }
@@ -532,7 +539,8 @@ function shareHomeData(oldData: unknown, newData: unknown): unknown {
     favorites,
     recent,
     groups,
-    latestBriefing,
+    latestBriefing: oldHome.latestBriefing,
+    briefingCount: oldHome.briefingCount,
   };
 }
 
@@ -3055,7 +3063,7 @@ export function App() {
         <footer className="pt-10 text-xs leading-relaxed text-[var(--dim)]">
           列表与详情头部价格为新浪实时行情（盘中每 4 秒刷新，接口异常时回退同花顺缓存），分析、估值与财务数据由同花顺金融数据 API 提供，美股板块为 Yahoo Finance
           主题/板块 ETF 代理行情，行情可能有延迟。页面内容仅供参考，不构成投资建议。
-          <span className="num block pt-1">版本标记 1218-防闪12 · 构建 12-18 17:10</span>
+          <span className="num block pt-1">版本标记 1218-防闪13 · 构建 12-18 20:14</span>
         </footer>
       </main>
     </div>
@@ -4242,15 +4250,29 @@ const BriefingSection = memo(function BriefingSection(props: {
         )}
         {briefing ? (
           <>
-            <h3 className="text-base font-semibold">{briefing.title}</h3>
+            {/* Fixed card geometry (pass 13): pass 12 only reserved a
+                minimum summary height, so a landing whose title wrapped
+                to two lines or whose summary ran a line shorter/longer
+                still changed the card height and shoved the sector
+                board below it in the swap frame — reproduced in the
+                probe as a 76px jump of everything under the card,
+                which is the 刷新一下 the user kept seeing. Title is now
+                one truncated line, the summary a fixed-height window
+                (6 lines on phones, 5 on wider screens; longer summaries
+                scroll inside it), and the expanded body a fixed-height
+                window too, so the card height is identical before and
+                after any landing and nothing below the card moves. */}
+            <h3
+              className="h-6 truncate text-base font-semibold"
+              title={briefing.title}
+            >
+              {briefing.title}
+            </h3>
             <p className="pt-1 text-xs text-[var(--dim)]">
               生成于 {fmtDateTime(briefing.generatedAt)}
               {briefing.source === "scheduled" ? " · 定时推送" : " · 手动生成"}
             </p>
-            {/* Reserved summary height (pass 12): a landing whose
-                summary is a line shorter/longer used to shift the
-                body and everything below the card in the swap frame. */}
-            <p className="min-h-[5.875rem] pt-3 text-base leading-relaxed">
+            <p className="mt-3 h-[10.5rem] overflow-y-auto overscroll-contain pr-1 text-base leading-relaxed sm:h-[8.75rem]">
               {briefing.summary}
             </p>
             {expanded && <BriefingBody body={briefing.body} />}
@@ -4264,7 +4286,10 @@ const BriefingSection = memo(function BriefingSection(props: {
             </button>
           </>
         ) : (
-          <p className="min-h-[4.5rem] text-sm leading-relaxed text-[var(--dim)]">
+          // Same height as the briefing state above (title + date +
+          // summary window + toggle), so the first briefing landing
+          // does not move anything below the card either.
+          <p className="h-[16rem] overflow-y-auto overscroll-contain text-sm leading-relaxed text-[var(--dim)] sm:h-[14.25rem]">
             {props.generating
               ? "简报生成中，完成后会直接出现在这里。"
               : props.emptyText}
@@ -4280,17 +4305,18 @@ const BriefingSection = memo(function BriefingSection(props: {
 const BriefingBody = memo(function BriefingBody({ body }: { body: string }) {
   const lines = body.split("\n");
   return (
-    // Bounded internal scroll (pass 12): the expanded body used to
-    // take its full text height in page flow, so a landing with a
-    // different-length body moved everything below the card in one
-    // frame — and when the new body was shorter while the user was
-    // scrolled deep into the old one, the page height shrank under
-    // them and scrollTop clamped, yanking the viewport. Real
-    // briefings always exceed this cap, so the card height is now
-    // identical before and after a landing; only the text inside
-    // the window swaps. overscroll-contain keeps the inner scroll
-    // from chaining into the page scroller at its ends.
-    <div className="max-h-[65vh] overflow-y-auto overscroll-contain pr-1 pt-3 text-base leading-relaxed">
+    // Fixed-height internal scroll (pass 12 bounded, pass 13 fixed):
+    // the expanded body used to take its full text height in page
+    // flow, so a landing with a different-length body moved
+    // everything below the card in one frame — and when the new body
+    // was shorter while the user was scrolled deep into the old one,
+    // the page height shrank under them and scrollTop clamped,
+    // yanking the viewport. max-h still let a short body shrink the
+    // card, so the window height is now exact: identical before and
+    // after any landing, only the text inside swaps.
+    // overscroll-contain keeps the inner scroll from chaining into
+    // the page scroller at its ends.
+    <div className="mt-3 h-[65vh] overflow-y-auto overscroll-contain pr-1 text-base leading-relaxed">
       {lines.map((line, index) => {
         const trimmed = line.trim();
         if (!trimmed) return null;
