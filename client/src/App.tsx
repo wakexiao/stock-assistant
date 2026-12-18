@@ -61,7 +61,7 @@ let realtimeSourceLabel: string | null = null;
 // every subscribed cell on the page.
 const realtimeEntryListeners = new Map<string, Set<() => void>>();
 const realtimeLabelListeners = new Set<() => void>();
-let realtimeRefetch: (() => void) | null = null;
+let realtimeRefetch: (() => Promise<void>) | null = null;
 // Consecutive empty polls. One transient failure keeps the last good
 // quotes (no whole-list source flip); a sustained outage still falls
 // back to 同花顺 as before.
@@ -216,6 +216,13 @@ function rememberFallbackPrices(stocks: HomeStock[]): void {
       const codes = [...fallbackNotifyPending];
       fallbackNotifyPending.clear();
       for (const code of codes) {
+        // A live Sina quote is what the cell displays; a fallback-only
+        // change must not re-render it (2026-12-18 pass 5: every price
+        // job landing still woke all ten price cells through this
+        // notify even though their visible digits never changed). The
+        // map already holds the fresh fallback, and a later quote
+        // outage notifies the entry itself, so the cell then reads it.
+        if (realtimeEntries.has(code)) continue;
         const set = fallbackEntryListeners.get(code);
         if (set) for (const listener of set) listener();
       }
@@ -242,8 +249,61 @@ function useFallbackEntry(thscode: string): FallbackEntry {
   );
 }
 
-function requestRealtimeRefetch(): void {
-  realtimeRefetch?.();
+// Home-query structural sharing (2026-12-18 pass 5, "还是会刷新"):
+// a price-job landing rewrites every stock's favLastPrice /
+// favChangePct / favUpdatedAt, so the refetched home payload differed
+// from the previous one on every landing and App re-rendered the
+// whole page even though nothing visible changed (displayed prices
+// come from the Sina store; tier badges ride along unchanged). When
+// a refetch differs ONLY in those fallback fields, keep the previous
+// payload identity — with notifyOnChangeProps: ["data"] that renders
+// literally nothing — after recording the fresh fallback prices in
+// the map above for a later Sina outage. Any visible change (tier
+// badge, briefing, membership, names) still lands normally.
+function homeVisibleFingerprint(home: Home): string {
+  const strip = (s: HomeStock) => ({
+    ...s,
+    favLastPrice: null,
+    favChangePct: null,
+    favUpdatedAt: null,
+  });
+  return JSON.stringify({
+    ...home,
+    holdings: home.holdings.map(strip),
+    favorites: home.favorites.map(strip),
+    recent: home.recent.map(strip),
+    groups: home.groups.map((g) => ({ ...g, stocks: g.stocks.map(strip) })),
+  });
+}
+
+function shareHomeData(oldData: unknown, newData: unknown): unknown {
+  const oldHome = oldData as Home | undefined;
+  const newHome = newData as Home;
+  if (!oldHome) return newHome;
+  if (homeVisibleFingerprint(oldHome) !== homeVisibleFingerprint(newHome)) {
+    return newHome;
+  }
+  rememberFallbackPrices([
+    ...newHome.holdings,
+    ...newHome.favorites,
+    ...newHome.recent,
+    ...newHome.groups.flatMap((g) => g.stocks),
+  ]);
+  return oldHome;
+}
+
+function requestRealtimeRefetch(): Promise<void> {
+  return realtimeRefetch?.() ?? Promise.resolve();
+}
+
+// True while Sina quotes are the displayed price source. The manual
+// 刷新行情 button reads this: with Sina live, a tap only refetches
+// Sina (per-cell digit updates, nothing else on the page moves); the
+// 同花顺 background job — whose completion invalidates the whole home
+// query — runs from the button only when Sina is down and the
+// fallback price is what is on screen (2026-12-18 pass 5).
+function realtimeIsLive(): boolean {
+  return realtimeSourceLabel !== null;
 }
 
 // A-share trading hours, Asia/Shanghai: Mon-Fri 9:30-11:30, 13:00-15:00.
@@ -364,8 +424,8 @@ const RealtimePoller = memo(function RealtimePoller(props: {
     if (query.data) applyRealtimeQuotes(query.data.quotes);
   }, [query.data]);
   useEffect(() => {
-    realtimeRefetch = () => {
-      void query.refetch();
+    realtimeRefetch = async () => {
+      await query.refetch();
     };
     return () => {
       realtimeRefetch = null;
@@ -1087,6 +1147,9 @@ export function App() {
     // drop data back to undefined and flash the skeleton/blank state
     // over a page the user is already reading.
     placeholderData: (previous) => previous,
+    // A refetch that only moved cached fallback prices keeps the old
+    // payload identity and renders nothing (see shareHomeData).
+    structuralSharing: shareHomeData,
   });
   // Skeleton is a first-load-only surface. Once home data has been
   // seen, no later refetch/eviction may bring it back over content.
@@ -1202,7 +1265,10 @@ export function App() {
     if (!job || job.status === "pending" || handledJobs.current.has(job.jobId)) return;
     handledJobs.current.add(job.jobId);
     setPendingPriceJob(null);
-    queryClient.invalidateQueries({ queryKey: ["home"] });
+    // No home invalidation here: savePrices already broadcasts
+    // ["home"] from the server, and invalidating again from the job
+    // poll queued a second refetch landing right behind the first —
+    // two whole-page data landings per refresh (2026-12-18 pass 5).
     // A stock added while this job was running was not in its batch;
     // check once more so its price fills in without another manual refresh.
     if (job.status === "done" && priceRecheckArmed.current) {
@@ -1998,9 +2064,25 @@ export function App() {
   // re-render (search typing, job polling, a home invalidation that
   // only changed the briefing) does not repaint the holdings list,
   // the briefing card and the sector board with it.
+  const [manualRefreshing, setManualRefreshing] = useState(false);
   const refreshListPrices = useCallback(() => {
+    // 刷新行情 with Sina live refetches ONLY Sina: the displayed
+    // prices update per cell and nothing else on the page is touched
+    // — no 同花顺 background job, no home invalidation, no whole-page
+    // landing. The 同花顺 job (fallback prices + valuation snapshot)
+    // still runs on page open when stale, and from this button only
+    // when Sina is down and the fallback is what is displayed
+    // (2026-12-18 pass 5: the job landing was the remaining
+    // whole-page repaint behind "点刷新行情还是会刷新").
+    if (realtimeIsLive()) {
+      setManualRefreshing(true);
+      void requestRealtimeRefetch().finally(() =>
+        setManualRefreshing(false),
+      );
+      return;
+    }
     refreshPrices.mutate(true);
-    requestRealtimeRefetch();
+    void requestRealtimeRefetch();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const removeHolding = useCallback((ref: StockRef) => {
@@ -2497,7 +2579,7 @@ export function App() {
             </section>
             <HoldingsSection
               holdings={home.data?.holdings ?? EMPTY_STOCKS}
-              refreshing={refreshPrices.isPending || pendingPriceJob !== null}
+              refreshing={manualRefreshing || refreshPrices.isPending || pendingPriceJob !== null}
               onRefresh={refreshListPrices}
               onOpen={openStock}
               onRemove={removeHolding}
@@ -2529,7 +2611,7 @@ export function App() {
           <GroupPanel
             key={activeGroup.id}
             group={activeGroup}
-            refreshing={refreshPrices.isPending || pendingPriceJob !== null}
+            refreshing={manualRefreshing || refreshPrices.isPending || pendingPriceJob !== null}
             onRefresh={refreshListPrices}
             onOpen={openStock}
             onRemoveMember={removeGroupMember}
@@ -2568,6 +2650,7 @@ export function App() {
         <footer className="pt-10 text-xs leading-relaxed text-[var(--dim)]">
           列表与详情头部价格为新浪实时行情（盘中每 4 秒刷新，接口异常时回退同花顺缓存），分析、估值与财务数据由同花顺金融数据 API 提供，美股板块为 Yahoo Finance
           主题/板块 ETF 代理行情，行情可能有延迟。页面内容仅供参考，不构成投资建议。
+          <span className="num block pt-1">版本标记 1218-防闪5</span>
         </footer>
       </main>
     </div>
