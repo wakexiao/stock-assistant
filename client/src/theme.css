@@ -112,6 +112,12 @@ html,
 body,
 [data-generated-space-root] {
   overscroll-behavior-y: contain;
+  /* No scroll anchoring: when a briefing landing changes the card's
+     height above the viewport, the browser must not compensate
+     scrollTop — that adjustment repainted the whole viewport and
+     read as a page refresh （防闪10). Content below moves once, in
+     the landing frame; the scroll position itself never moves. */
+  overflow-anchor: none;
   /* Reserve the scrollbar gutter permanently: content height crossing
      the viewport (briefing/board landing, tab switches) must not make
      the scrollbar appear/disappear and shift the whole page sideways. */

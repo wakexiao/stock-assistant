@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -2979,7 +2979,7 @@ export function App() {
         <footer className="pt-10 text-xs leading-relaxed text-[var(--dim)]">
           列表与详情头部价格为新浪实时行情（盘中每 4 秒刷新，接口异常时回退同花顺缓存），分析、估值与财务数据由同花顺金融数据 API 提供，美股板块为 Yahoo Finance
           主题/板块 ETF 代理行情，行情可能有延迟。页面内容仅供参考，不构成投资建议。
-          <span className="num block pt-1">版本标记 1218-防闪9 · 构建 12-18 16:55</span>
+          <span className="num block pt-1">版本标记 1218-防闪11 · 构建 12-18 17:08</span>
         </footer>
       </main>
     </div>
@@ -3794,9 +3794,26 @@ const HoldingsSection = memo(function HoldingsSection(props: {
 // generate mutation and job poll. App never re-renders for a briefing;
 // holdings/tabs/sector are not even diffed. Generating stays on until
 // the new briefing id is actually in the query data, so the button
-// flip, status clear, text swap and height change land in ONE frame,
-// and BriefingSection animates that height change so the content
-// below glides instead of jumping.
+// flip, status clear, text swap and height change land in ONE frame.
+//
+// Pass 10 (user on 防闪9: 点击生成简报数据获取到后还是会刷新）: the
+// landing path was re-audited end to end. Server side is clean:
+// saveBriefing invalidates only ["briefing"] (saveGroupBriefing only
+// ["group-briefing", id]) — never home/sector/list-prices — the
+// briefing agent task writes nothing else (its snapshot/valuation
+// fetches stay inside the task), and the SDK bridge applies the
+// broadcast to that one key. What pass 8 added, though, was a 320ms
+// height transition on the card: every animation frame re-laid-out
+// and repainted everything below the card (the whole sector board +
+// footer) in the phone webview, which rasterises that moving region
+// as a blank flash — the same whole-page 刷新 the user kept seeing,
+// now stretched over a third of a second, with scroll anchoring
+// fighting the height change frame by frame. The animation is gone:
+// the card takes its new height in the same single frame as the text
+// swap, overflow-anchor is off on the scroller (theme.css) so the
+// browser never compensates scrollTop, and the landing renders
+// BriefingSection exactly once (stable onGenerate, no redundant
+// refetch once the new id is in, pending-clear bails on memo).
 type BriefingJobResult = {
   status: "pending" | "done" | "failed";
   jobId: number | null;
@@ -3807,6 +3824,7 @@ function LiveBriefingSection(props: {
   title: string;
   emptyText: string;
   generateLabel?: string;
+  expandedStorageKey: string;
   queryKey: readonly (string | number)[];
   fetchBriefing: () => Promise<{ briefing: Briefing | null }>;
   generate: () => Promise<BriefingJobResult>;
@@ -3851,11 +3869,16 @@ function LiveBriefingSection(props: {
     onError: (err) =>
       setError(err instanceof Error ? err.message : String(err)),
   });
+  // Stable across landings (pass 10): depending on briefing.id gave
+  // BriefingSection a new onGenerate identity in the landing frame
+  // and again on the pending-clear render, defeating its memo.
+  const briefingIdRef = useRef<number | null>(null);
+  briefingIdRef.current = briefing?.id ?? null;
   const onGenerate = useCallback(() => {
-    startBriefingIdRef.current = briefing?.id ?? null;
+    startBriefingIdRef.current = briefingIdRef.current;
     generate.mutate();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [briefing?.id]);
+  }, []);
   const jobQuery = useQuery({
     queryKey: ["job", pendingJobId ?? 0],
     queryFn: () => api.getJob({ jobId: pendingJobId as number }),
@@ -3875,12 +3898,19 @@ function LiveBriefingSection(props: {
       return;
     }
     // Done: the briefing row was written before the job finished, and
-    // saveBriefing already broadcast this card's query key. Refetch
-    // once here as well in case the broadcast raced the poll — the
-    // structural sharing above makes a duplicate landing render
-    // nothing, and pendingJobId stays set until the new id is in the
-    // data, so 生成中… clears in the same frame the text swaps.
-    void briefingQuery.refetch();
+    // saveBriefing already broadcast this card's query key, so the new
+    // briefing is normally already on screen (the 4s poll trails the
+    // broadcast). Refetch only when it is not — the broadcast raced
+    // the poll — so the common landing has no second fetch/render
+    // cycle seconds later (pass 10). pendingJobId stays set until the
+    // new id is in the data, so 生成中… clears in the same frame the
+    // text swaps.
+    if (
+      briefingIdRef.current === null ||
+      briefingIdRef.current === startBriefingIdRef.current
+    ) {
+      void briefingQuery.refetch();
+    }
     // Safety valve: never leave the button stuck on 生成中… if the
     // new briefing somehow never arrives.
     const timer = window.setTimeout(() => setPendingJobId(null), 30000);
@@ -3907,6 +3937,7 @@ function LiveBriefingSection(props: {
       onGenerate={onGenerate}
       emptyText={props.emptyText}
       generateLabel={props.generateLabel}
+      expandedStorageKey={props.expandedStorageKey}
     />
   );
 }
@@ -3918,6 +3949,7 @@ const HoldingsBriefingSection = memo(function HoldingsBriefingSection(props: {
     <LiveBriefingSection
       title="盘前简报"
       emptyText="还没有简报。交易日盘前会定时推送一期到聊天并同步到这里：市场研判、重要资讯、持仓动向三段，没变化的持仓不点名。也可以点「生成一期」现在就生成。"
+      expandedStorageKey="ge-gu-briefing-expanded:holdings"
       queryKey={["briefing"]}
       fetchBriefing={() => api.getBriefing({})}
       generate={() => api.generateBriefing({})}
@@ -3942,6 +3974,7 @@ const GroupBriefingSection = memo(function GroupBriefingSection(props: {
           ? "组里有股票后，点「生成一期」就能生成针对本组的简报：市场研判、重要资讯、组内动向三段，没变化的股票不点名。"
           : "还没有本组简报。点「生成一期」，按市场研判、重要资讯、组内动向三段梳理隔夜外围和本组股票的重要变化，没变化的不点名。"
       }
+      expandedStorageKey={`ge-gu-briefing-expanded:group-${groupId}`}
       queryKey={["group-briefing", groupId]}
       fetchBriefing={() => api.getGroupBriefing({ groupId })}
       generate={() => api.generateGroupBriefing({ groupId })}
@@ -3958,50 +3991,48 @@ const BriefingSection = memo(function BriefingSection(props: {
   onGenerate: () => void;
   emptyText: string;
   generateLabel?: string;
+  expandedStorageKey: string;
 }) {
-  const [expanded, setExpanded] = useState(false);
-  const briefing = props.briefing;
-  // Smooth the card's height when a new briefing lands (pass 8): the
-  // summary/body length differs every time, and an instant height jump
-  // shoved everything below the card in one frame — read as a page
-  // refresh even though only the card changed. The layout effect runs
-  // before paint with the new content already in the DOM, so it can
-  // pin the card to its previous height and transition to the new
-  // one; content below glides. Only a briefing-id change animates —
-  // the user's own 展开/收起 stays instant — and reduced-motion users
-  // get the instant swap.
-  const cardRef = useRef<HTMLDivElement>(null);
-  const prevBriefingIdRef = useRef<number | null>(briefing?.id ?? null);
-  const prevCardHeightRef = useRef<number | null>(null);
-  useLayoutEffect(() => {
-    const el = cardRef.current;
-    if (!el) return;
-    const newId = briefing?.id ?? null;
-    const prevHeight = prevCardHeightRef.current;
-    const newHeight = el.offsetHeight;
-    if (
-      newId !== prevBriefingIdRef.current &&
-      prevHeight !== null &&
-      Math.abs(newHeight - prevHeight) > 2 &&
-      !window.matchMedia("(prefers-reduced-motion: reduce)").matches
-    ) {
-      el.style.height = `${prevHeight}px`;
-      el.style.overflow = "hidden";
-      void el.offsetHeight;
-      el.style.transition = "height 320ms ease";
-      el.style.height = `${newHeight}px`;
-      const done = () => {
-        el.style.height = "";
-        el.style.overflow = "";
-        el.style.transition = "";
-        el.removeEventListener("transitionend", done);
-      };
-      el.addEventListener("transitionend", done);
-      window.setTimeout(done, 450);
+  // Expanded state persists per card (pass 11): the user expanded the
+  // briefing, tapped 生成一期， and when the new briefing landed the
+  // card had collapsed — the component (or the whole page, during the
+  // 1-2 minute generation wait) remounted and the useState was lost,
+  // which is itself the 页面刷新 he saw. Nothing in this tree remounts
+  // the card on a data landing (no key change, no branch flip), so the
+  // remount comes from outside React; persisting expanded in
+  // localStorage makes the landing — and any reload — keep the card
+  // exactly as the user left it, only the text swaps. Other expand
+  // states audited: activeTab + scroll + selected already restore
+  // from sessionStorage ui-state, detail tab persists per stock;
+  // sort/create/picker/swipe modes are transient and correctly reset.
+  const [expanded, setExpanded] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(props.expandedStorageKey) === "1";
+    } catch {
+      return false;
     }
-    prevBriefingIdRef.current = newId;
-    prevCardHeightRef.current = newHeight;
   });
+  const toggleExpanded = useCallback(() => {
+    setExpanded((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(props.expandedStorageKey, next ? "1" : "0");
+      } catch {
+        // Storage unavailable: in-memory state still works.
+      }
+      return next;
+    });
+  }, [props.expandedStorageKey]);
+  const briefing = props.briefing;
+  // No height animation on landing (pass 10): pass 8 transitioned the
+  // card height over 320ms so content below would glide, but every
+  // animation frame re-laid-out and repainted the whole sector board
+  // below in the phone webview — a third of a second of whole-region
+  // repaint the user read as 页面刷新， worse than the one-frame jump
+  // it replaced. The card now takes its new height in the same frame
+  // as the text swap; nothing below is repainted beyond that frame,
+  // and overflow-anchor:none (theme.css) stops the browser from
+  // compensating scrollTop for the height change.
   return (
     <section className="pt-8">
       <div className="flex items-center justify-between gap-3">
@@ -4033,10 +4064,7 @@ const BriefingSection = memo(function BriefingSection(props: {
           )}
         </button>
       </div>
-      <div
-        ref={cardRef}
-        className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4"
-      >
+      <div className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
         {props.error && (
           <p role="alert" className="pb-2 text-sm text-[var(--up)]">
             {props.error}
@@ -4054,7 +4082,7 @@ const BriefingSection = memo(function BriefingSection(props: {
             <button
               type="button"
               aria-label={expanded ? "收起简报全文" : "展开简报全文"}
-              onClick={() => setExpanded(!expanded)}
+              onClick={toggleExpanded}
               className="pt-3 text-sm text-[var(--dim)] underline underline-offset-4"
             >
               {expanded ? "收起全文" : "展开全文"}
