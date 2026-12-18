@@ -163,6 +163,85 @@ function useRealtimeSourceLabel(): string | null {
   );
 }
 
+// Cached 同花顺 fallback prices, kept in a plain map instead of row
+// props (2026-12-18, "点刷新行情页面空白闪一下"): a price-job landing
+// rewrites every stock's favLastPrice/favChangePct, and when those
+// rode in as row props every holdings row re-rendered and repainted
+// at once even though the displayed digits come from the Sina quote
+// and did not change — ten transformed row layers re-rasterising in
+// the same frame is what the phone webview showed as a blank flash
+// (scroll position never moved, screenshot diff was empty). Sections
+// record the latest fallback here during render (idempotent write,
+// before their rows render); LivePrice reads it only when no Sina
+// quote is live, so a landing whose visible digits are unchanged now
+// re-renders zero rows, and a later quote outage still falls back to
+// the freshest 同花顺 price.
+interface FallbackEntry {
+  price: number | null;
+  changePct: number | null;
+}
+
+const EMPTY_FALLBACK_ENTRY: FallbackEntry = { price: null, changePct: null };
+const fallbackEntries = new Map<string, FallbackEntry>();
+const fallbackEntryListeners = new Map<string, Set<() => void>>();
+// Notifications are deferred to a microtask: sections record fallbacks
+// during render, and notifying then would setState in price cells
+// mid-render. The map write itself is synchronous, so first paint and
+// quote-outage fallback always read the freshest value; the deferred
+// notify then re-renders only the cells whose fallback actually moved
+// (the no-Sina path, where the fallback IS the displayed price).
+const fallbackNotifyPending = new Set<string>();
+let fallbackNotifyScheduled = false;
+
+function rememberFallbackPrices(stocks: HomeStock[]): void {
+  for (const stock of stocks) {
+    const prev = fallbackEntries.get(stock.thscode);
+    if (
+      prev &&
+      prev.price === stock.favLastPrice &&
+      prev.changePct === stock.favChangePct
+    ) {
+      continue;
+    }
+    fallbackEntries.set(stock.thscode, {
+      price: stock.favLastPrice,
+      changePct: stock.favChangePct,
+    });
+    fallbackNotifyPending.add(stock.thscode);
+  }
+  if (fallbackNotifyPending.size > 0 && !fallbackNotifyScheduled) {
+    fallbackNotifyScheduled = true;
+    queueMicrotask(() => {
+      fallbackNotifyScheduled = false;
+      const codes = [...fallbackNotifyPending];
+      fallbackNotifyPending.clear();
+      for (const code of codes) {
+        const set = fallbackEntryListeners.get(code);
+        if (set) for (const listener of set) listener();
+      }
+    });
+  }
+}
+
+function useFallbackEntry(thscode: string): FallbackEntry {
+  return useSyncExternalStore(
+    (listener) => {
+      let set = fallbackEntryListeners.get(thscode);
+      if (!set) {
+        set = new Set();
+        fallbackEntryListeners.set(thscode, set);
+      }
+      set.add(listener);
+      return () => {
+        set.delete(listener);
+        if (set.size === 0) fallbackEntryListeners.delete(thscode);
+      };
+    },
+    () => fallbackEntries.get(thscode) ?? EMPTY_FALLBACK_ENTRY,
+    () => EMPTY_FALLBACK_ENTRY,
+  );
+}
+
 function requestRealtimeRefetch(): void {
   realtimeRefetch?.();
 }
@@ -205,20 +284,17 @@ function todayShanghai(now: Date): string {
 // change: no background tint, no transition, nothing else on the row
 // repaints. The cell has a fixed width/height and tabular digits, so
 // a price gaining/losing a digit never shifts the row layout.
-// Primitive props only (not the stock object): a home refetch replaces
-// every stock object whose favUpdatedAt moved, and object identity
-// would re-render every price cell even when the displayed digits are
-// unchanged. With primitives, memo skips the cell unless its own
-// fallback price/pct actually changed.
+// No fallback props: the cached 同花顺 price lives in the
+// fallbackPrices map above, so a price-job landing that only moves
+// fallback values re-renders neither this cell nor its row.
 const LivePrice = memo(function LivePrice(props: {
   thscode: string;
-  fallbackPrice: number | null;
-  fallbackChangePct: number | null;
   pctClassName?: string;
 }) {
   const { quote } = useRealtimeEntry(props.thscode);
-  const price = quote?.price ?? props.fallbackPrice;
-  const changePct = quote?.changePct ?? props.fallbackChangePct;
+  const fallback = useFallbackEntry(props.thscode);
+  const price = quote?.price ?? fallback.price;
+  const changePct = quote?.changePct ?? fallback.changePct;
   return (
     <span className="flex h-11 w-[4.75rem] shrink-0 flex-col justify-center text-right">
       <span className="num block whitespace-nowrap text-base font-semibold leading-6">
@@ -566,6 +642,35 @@ function SwipeDeleteRow(props: {
 }) {
   const [confirming, setConfirming] = useState(false);
   const [dragOffset, setDragOffset] = useState<number | null>(null);
+  // Transform/transition exist only while dragging or animating
+  // open/closed. A permanent translateX(0) + transition-transform on
+  // every row gave each row its own composited layer; when a data
+  // landing repainted the list, all those layers re-rasterised in one
+  // frame and the phone webview flashed blank （点刷新行情空白闪一下，
+  // scroll position unchanged). At rest the row is plain flow content.
+  const [animating, setAnimating] = useState(false);
+  const animateTimerRef = useRef<number | undefined>(undefined);
+  const startAnimating = useCallback(() => {
+    setAnimating(true);
+    window.clearTimeout(animateTimerRef.current);
+    animateTimerRef.current = window.setTimeout(
+      () => setAnimating(false),
+      280,
+    );
+  }, []);
+  useEffect(
+    () => () => window.clearTimeout(animateTimerRef.current),
+    [],
+  );
+  // Open flips (tap elsewhere, focus, another row opening) animate in
+  // the same commit: adjusting state during render puts the
+  // transition on the row before the offset changes, where an effect
+  // would land a frame late and the row would jump shut.
+  const [prevOpen, setPrevOpen] = useState(props.open);
+  if (prevOpen !== props.open) {
+    setPrevOpen(props.open);
+    startAnimating();
+  }
   const rowRef = useRef<HTMLLIElement | null>(null);
   const dragRef = useRef<{
     pointerId: number;
@@ -641,6 +746,9 @@ function SwipeDeleteRow(props: {
     if (drag.lock !== "horizontal") return;
     // The click that follows a swipe must not open the stock detail.
     suppressClickUntilRef.current = Date.now() + 400;
+    // Snap open/closed animates even when the open state itself does
+    // not change (dragged partway and released back to closed).
+    startAnimating();
     setDragOffset(null);
     // A cancel event's coordinates are unreliable (often 0); judge it by
     // the last tracked position, by position only — if the finger had
@@ -701,15 +809,17 @@ function SwipeDeleteRow(props: {
       </button>
       <div
         className={`relative z-10 flex touch-pan-y select-none items-center gap-1 bg-[var(--surface)] pr-2 ${
-          dragOffset === null
+          animating && dragOffset === null
             ? "transition-transform duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
-            : "transition-none"
+            : ""
         }`}
         style={{
-          transform: `translateX(${offset}px)`,
-          // Composited layer only while actually dragging: a permanent
-          // will-change on every row made the webview repaint all rows
-          // on each realtime poll (part of the page-flash report).
+          // No transform at all at rest (see animating above): a
+          // permanent translateX(0) layer per row is what flashed.
+          transform:
+            offset !== 0 || dragOffset !== null || animating
+              ? `translateX(${offset}px)`
+              : undefined,
           willChange: dragOffset === null ? undefined : "transform",
           WebkitTouchCallout: "none",
         }}
@@ -972,7 +1082,16 @@ export function App() {
     // (briefing, groups, rows) at the same identity, so a refetch
     // whose content did not change now renders nothing at all.
     notifyOnChangeProps: ["data", "error", "isLoading"],
+    // Old content stays on screen through every refetch: an
+    // invalidation (price job landing, server broadcast) must never
+    // drop data back to undefined and flash the skeleton/blank state
+    // over a page the user is already reading.
+    placeholderData: (previous) => previous,
   });
+  // Skeleton is a first-load-only surface. Once home data has been
+  // seen, no later refetch/eviction may bring it back over content.
+  const homeEverLoadedRef = useRef(false);
+  if (home.data) homeEverLoadedRef.current = true;
 
   // 新浪实时行情 codes: every stock on screen (holdings + watchlist
   // groups + recent + the open detail). The query itself lives in the
@@ -2353,7 +2472,7 @@ export function App() {
             onRefreshAnalysis={refreshSelectedAnalysis}
             onRefresh={refreshSelectedDetail}
           />
-        ) : !home.data && home.isLoading ? (
+        ) : !home.data && home.isLoading && !homeEverLoadedRef.current ? (
           <HomeSkeleton />
         ) : !home.data && home.error ? (
           <div className="pt-8">
@@ -2680,8 +2799,9 @@ const GroupPicker = memo(function GroupPicker(props: {
 // briefing save, valuation snapshot) replaces every stock object whose
 // favUpdatedAt moved; object-identity props re-rendered all rows at
 // once — the whole list repainted and read as a page refresh. Now a
-// row re-renders only when its own name/tier/fallback price changed,
-// and the realtime cell inside still updates itself per poll.
+// row re-renders only when its own name/tier changed (fallback prices
+// live in the fallbackPrices map, not in props), and the realtime
+// cell inside still updates itself per poll.
 interface StockRowProps {
   thscode: string;
   ticker: string;
@@ -2690,8 +2810,6 @@ interface StockRowProps {
   assetType: string;
   tier: HomeStock["valuationTier"];
   tierSource: HomeStock["valuationTierSource"];
-  favLastPrice: number | null;
-  favChangePct: number | null;
 }
 
 function rowRef(props: StockRowProps): StockRef {
@@ -2735,11 +2853,7 @@ const HoldingsRow = memo(function HoldingsRow(
             {props.assetType === "fund-etf" ? " · ETF" : ""}
           </span>
         </span>
-        <LivePrice
-          thscode={props.thscode}
-          fallbackPrice={props.favLastPrice}
-          fallbackChangePct={props.favChangePct}
-        />
+        <LivePrice thscode={props.thscode} />
       </TapButton>
     </SwipeDeleteRow>
   );
@@ -2784,11 +2898,7 @@ const GroupMemberRow = memo(function GroupMemberRow(
             {props.assetType === "fund-etf" ? " · ETF" : ""}
           </span>
         </span>
-        <LivePrice
-          thscode={props.thscode}
-          fallbackPrice={props.favLastPrice}
-          fallbackChangePct={props.favChangePct}
-        />
+        <LivePrice thscode={props.thscode} />
       </TapButton>
       {props.sorting && (
         <span className="flex shrink-0 gap-1">
@@ -2840,8 +2950,6 @@ const RecentRow = memo(function RecentRow(
         {props.showPrice && (
           <LivePrice
             thscode={props.thscode}
-            fallbackPrice={props.favLastPrice}
-            fallbackChangePct={props.favChangePct}
             pctClassName="num block text-sm"
           />
         )}
@@ -2955,6 +3063,7 @@ const GroupPanel = memo(function GroupPanel(props: {
       setOpenSwipeCode(open ? thscode : null),
     [],
   );
+  rememberFallbackPrices(group.stocks);
   const updatedAt = group.stocks
     .map((s) => s.favUpdatedAt)
     .filter((t): t is string => t !== null)
@@ -3131,8 +3240,6 @@ const GroupPanel = memo(function GroupPanel(props: {
                 assetType={stock.assetType}
                 tier={stock.valuationTier}
                 tierSource={stock.valuationTierSource}
-                favLastPrice={stock.favLastPrice}
-                favChangePct={stock.favChangePct}
                 groupName={group.name}
                 open={openSwipeCode === stock.thscode}
                 sorting={sorting}
@@ -3194,6 +3301,7 @@ const HoldingsSection = memo(function HoldingsSection(props: {
       setOpenSwipeCode(open ? thscode : null),
     [],
   );
+  rememberFallbackPrices(props.holdings);
   const updatedAt = props.holdings
     .map((h) => h.favUpdatedAt)
     .filter((t): t is string => t !== null)
@@ -3244,8 +3352,6 @@ const HoldingsSection = memo(function HoldingsSection(props: {
               assetType={stock.assetType}
               tier={stock.valuationTier}
               tierSource={stock.valuationTierSource}
-              favLastPrice={stock.favLastPrice}
-              favChangePct={stock.favChangePct}
               open={openSwipeCode === stock.thscode}
               onOpen={props.onOpen}
               onRemove={props.onRemove}
@@ -3433,6 +3539,7 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
     // structural sharing an identical refetch keeps the data identity,
     // so it now renders nothing at all.
     notifyOnChangeProps: ["data", "error", "isLoading"],
+    placeholderData: (previous) => previous,
     // While either market is intraday, re-check every 5 minutes so an
     // open page keeps showing today's moves (the server only starts a
     // fetch job when its 5-minute intraday cache has expired).
@@ -3971,6 +4078,7 @@ const StockList = memo(function StockList(props: {
   onClear?: () => void;
   clearing?: boolean;
 }) {
+  rememberFallbackPrices(props.stocks);
   return (
     <section className="pt-8">
       <div className="flex items-baseline justify-between gap-3">
@@ -4003,8 +4111,6 @@ const StockList = memo(function StockList(props: {
               assetType={stock.assetType}
               tier={stock.valuationTier}
               tierSource={stock.valuationTierSource}
-              favLastPrice={stock.favLastPrice}
-              favChangePct={stock.favChangePct}
               inWatchlist={stock.groupIds.length > 0}
               showPrice={props.showPrice}
               onOpen={props.onOpen}
