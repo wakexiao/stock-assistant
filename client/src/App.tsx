@@ -249,30 +249,103 @@ function useFallbackEntry(thscode: string): FallbackEntry {
   );
 }
 
-// Home-query structural sharing (2026-12-18 pass 5, "还是会刷新"):
+// Home-query structural sharing, slice by slice (pass 5 + pass 7,
+// 2026-12-18 "盘前简报生成也会有这个问题"):
 // a price-job landing rewrites every stock's favLastPrice /
-// favChangePct / favUpdatedAt, so the refetched home payload differed
-// from the previous one on every landing and App re-rendered the
-// whole page even though nothing visible changed (displayed prices
-// come from the Sina store; tier badges ride along unchanged). When
-// a refetch differs ONLY in those fallback fields, keep the previous
-// payload identity — with notifyOnChangeProps: ["data"] that renders
-// literally nothing — after recording the fresh fallback prices in
-// the map above for a later Sina outage. Any visible change (tier
-// badge, briefing, membership, names) still lands normally.
-function homeVisibleFingerprint(home: Home): string {
-  const strip = (s: HomeStock) => ({
+// favChangePct / favUpdatedAt, and opening a detail rewrites
+// lastViewedAt — none of those are displayed from the home payload
+// (prices come from the Sina store / fallback map; recent order is
+// the array order itself), so they are stripped from every
+// fingerprint below and the fresh fallbacks are recorded in the map
+// above for a later Sina outage.
+// Pass 5 kept the whole previous payload only when NOTHING visible
+// changed; the moment one slice changed (a new briefing landing),
+// the refetch handed App brand-new holdings/groups/recent arrays, so
+// every memoized section got new props and the whole page repainted
+// behind the briefing card — the same blank-flash the holdings fix
+// removed, arriving through the briefing. Now each slice keeps its
+// previous identity when its visible content is unchanged: a
+// briefing landing replaces only latestBriefing, a tier-badge
+// landing only the lists that carry that stock (and inside them,
+// unchanged stock objects are reused), a group briefing only that
+// group. Optimistic setQueryData updates flow through here too, so
+// an add/remove/rename/sort likewise keeps every untouched slice
+// and group at its exact previous identity. When nothing visible
+// changed at all, the previous payload identity is kept and — with
+// notifyOnChangeProps: ["data"] — the landing renders literally
+// nothing.
+function stockVisibleFingerprint(s: HomeStock): string {
+  return JSON.stringify({
     ...s,
     favLastPrice: null,
     favChangePct: null,
     favUpdatedAt: null,
+    lastViewedAt: null,
   });
+}
+
+function shareStockList(
+  oldList: HomeStock[],
+  newList: HomeStock[],
+): HomeStock[] {
+  if (
+    oldList.length === newList.length &&
+    oldList.every(
+      (s, i) =>
+        stockVisibleFingerprint(s) ===
+        stockVisibleFingerprint(newList[i] as HomeStock),
+    )
+  ) {
+    return oldList;
+  }
+  const oldByCode = new Map(oldList.map((s) => [s.thscode, s]));
+  return newList.map((s) => {
+    const old = oldByCode.get(s.thscode);
+    return old && stockVisibleFingerprint(old) === stockVisibleFingerprint(s)
+      ? old
+      : s;
+  });
+}
+
+function groupVisibleFingerprint(g: WatchlistGroup): string {
   return JSON.stringify({
-    ...home,
-    holdings: home.holdings.map(strip),
-    favorites: home.favorites.map(strip),
-    recent: home.recent.map(strip),
-    groups: home.groups.map((g) => ({ ...g, stocks: g.stocks.map(strip) })),
+    id: g.id,
+    name: g.name,
+    stocks: g.stocks.map((s) => stockVisibleFingerprint(s)),
+    latestBriefing: g.latestBriefing,
+  });
+}
+
+function shareGroups(
+  oldGroups: WatchlistGroup[],
+  newGroups: WatchlistGroup[],
+): WatchlistGroup[] {
+  if (
+    oldGroups.length === newGroups.length &&
+    oldGroups.every(
+      (g, i) =>
+        groupVisibleFingerprint(g) ===
+        groupVisibleFingerprint(newGroups[i] as WatchlistGroup),
+    )
+  ) {
+    return oldGroups;
+  }
+  const oldById = new Map(oldGroups.map((g) => [g.id, g]));
+  return newGroups.map((g) => {
+    const old = oldById.get(g.id);
+    if (!old) return g;
+    if (groupVisibleFingerprint(old) === groupVisibleFingerprint(g)) {
+      return old;
+    }
+    return {
+      ...g,
+      stocks: shareStockList(old.stocks, g.stocks),
+      latestBriefing:
+        JSON.stringify(old.latestBriefing) ===
+        JSON.stringify(g.latestBriefing)
+          ? old.latestBriefing
+          : g.latestBriefing,
+    };
   });
 }
 
@@ -280,16 +353,39 @@ function shareHomeData(oldData: unknown, newData: unknown): unknown {
   const oldHome = oldData as Home | undefined;
   const newHome = newData as Home;
   if (!oldHome) return newHome;
-  if (homeVisibleFingerprint(oldHome) !== homeVisibleFingerprint(newHome)) {
-    return newHome;
-  }
   rememberFallbackPrices([
     ...newHome.holdings,
     ...newHome.favorites,
     ...newHome.recent,
     ...newHome.groups.flatMap((g) => g.stocks),
   ]);
-  return oldHome;
+  const holdings = shareStockList(oldHome.holdings, newHome.holdings);
+  const favorites = shareStockList(oldHome.favorites, newHome.favorites);
+  const recent = shareStockList(oldHome.recent, newHome.recent);
+  const groups = shareGroups(oldHome.groups, newHome.groups);
+  const latestBriefing =
+    JSON.stringify(oldHome.latestBriefing) ===
+    JSON.stringify(newHome.latestBriefing)
+      ? oldHome.latestBriefing
+      : newHome.latestBriefing;
+  if (
+    holdings === oldHome.holdings &&
+    favorites === oldHome.favorites &&
+    recent === oldHome.recent &&
+    groups === oldHome.groups &&
+    latestBriefing === oldHome.latestBriefing &&
+    newHome.briefingCount === oldHome.briefingCount
+  ) {
+    return oldHome;
+  }
+  return {
+    ...newHome,
+    holdings,
+    favorites,
+    recent,
+    groups,
+    latestBriefing,
+  };
 }
 
 // Sector-board structural sharing (2026-12-18 pass 6, 热门板块刷新
@@ -1099,6 +1195,42 @@ function keepIfSameJson<T>(previous: T | null, next: T): T {
   }
 }
 
+// Detail slice sharing (pass 7): a detail re-read after analysis
+// generation changes only the recommendation (fresh tier in the
+// grading), and a manual refresh often lands identical history /
+// financials with a new snapshot. Swapping in a wholly new detail
+// object re-rendered every subsection that took `detail` as a prop
+// (chart, financials, profile, recommendation) even when their data
+// was byte-identical. Reuse each unchanged section object so the
+// memoized subsections — which now take section slices, not the
+// whole detail — skip unless their own data moved.
+function shareDetail(previous: Detail | null, next: Detail): Detail {
+  if (!previous || previous.thscode !== next.thscode) return next;
+  const share = <T,>(oldSlice: T, newSlice: T): T =>
+    JSON.stringify(oldSlice) === JSON.stringify(newSlice)
+      ? oldSlice
+      : newSlice;
+  const shared: Detail = {
+    ...next,
+    snapshot: share(previous.snapshot, next.snapshot),
+    history: share(previous.history, next.history),
+    valuation: share(previous.valuation, next.valuation),
+    financial: share(previous.financial, next.financial),
+    technical: share(previous.technical, next.technical),
+    recommendation: share(previous.recommendation, next.recommendation),
+  };
+  return shared.snapshot === previous.snapshot &&
+    shared.history === previous.history &&
+    shared.valuation === previous.valuation &&
+    shared.financial === previous.financial &&
+    shared.technical === previous.technical &&
+    shared.recommendation === previous.recommendation &&
+    shared.fetchedAt === previous.fetchedAt &&
+    shared.fromCache === previous.fromCache
+    ? previous
+    : shared;
+}
+
 export function App() {
   const queryClient = useQueryClient();
   // Restore where the user was (tab, open stock, search) if the page was
@@ -1364,8 +1496,18 @@ export function App() {
     if (job.status === "failed") {
       setBriefingError(job.error ?? "简报生成失败，请重试。");
     }
-    queryClient.invalidateQueries({ queryKey: ["home"] });
-  }, [briefingJob.data, queryClient]);
+    // No home invalidation here: saveBriefing already broadcasts
+    // ["home"] from the server when the new briefing lands (manual
+    // generation and the scheduled saveBriefing alike), and
+    // invalidating again from the job poll queued a second refetch
+    // landing right behind the first — two whole-page data landings
+    // per generation, the double-invalidation pass 5 removed from
+    // the price job ("盘前简报生成也会有这个问题", pass 7). A failed
+    // job changed nothing server-side, so it needs no refetch either;
+    // the error above is the whole update. Slice sharing in
+    // shareHomeData confines the one broadcast landing to the
+    // briefing card.
+  }, [briefingJob.data]);
 
   // Group operations are optimistic: the tab/list updates the moment the
   // user taps, the server call only confirms. No home refetch on success,
@@ -1717,7 +1859,9 @@ export function App() {
         message: job.error ?? "简报生成失败，请重试。",
       });
     }
-    queryClient.invalidateQueries({ queryKey: ["home"] });
+    // No home invalidation here either: saveGroupBriefing broadcasts
+    // ["home"] server-side, and slice sharing confines that landing
+    // to this one group (see the briefing job above, pass 7).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [groupBriefingJob.data, queryClient]);
 
@@ -1782,7 +1926,7 @@ export function App() {
         // Only paint if this stock is still the open one.
         if (selectedRef.current?.thscode === args.ref.thscode) {
           const detail = data.detail;
-          setDetailData((prev) => keepIfSameJson(prev, detail));
+          setDetailData((prev) => shareDetail(prev, detail));
         }
       }
       if (data.status === "pending" && data.jobId) {
@@ -1792,7 +1936,20 @@ export function App() {
         setDetailError(data.error ?? "取数任务失败，请重试。");
       } else {
         setDetailError(null);
-        queryClient.invalidateQueries({ queryKey: ["home"] });
+        // The detail read touched lastViewedAt (recent order) and may
+        // have stored a fresh profit growth (preliminary tier), so
+        // home is stale — but the user is reading the detail page,
+        // and refetching home now lands a whole new payload behind
+        // it for zero visible benefit (pass 7 audit: this fired on
+        // every detail open, every detail refresh, and again after
+        // every analysis generation via its detail re-read). Mark
+        // stale without refetching; goHome refetches then, where
+        // slice sharing confines the landing to the recent list /
+        // the one tier badge that moved.
+        queryClient.invalidateQueries({
+          queryKey: ["home"],
+          refetchType: "none",
+        });
       }
     },
     onError: (error) => {
@@ -2103,6 +2260,12 @@ export function App() {
   function goHome() {
     setSelected(null);
     setPickerFor(null);
+    // Pick up anything the detail visit marked stale (recent order,
+    // tier badge) now that the lists are on screen again; slice
+    // sharing keeps the landing confined to what actually changed.
+    if (queryClient.getQueryState(["home"])?.isInvalidated) {
+      queryClient.invalidateQueries({ queryKey: ["home"] });
+    }
     const y = listScrollRef.current;
     requestAnimationFrame(() => scrollPageTo(y));
   }
@@ -2697,7 +2860,7 @@ export function App() {
         <footer className="pt-10 text-xs leading-relaxed text-[var(--dim)]">
           列表与详情头部价格为新浪实时行情（盘中每 4 秒刷新，接口异常时回退同花顺缓存），分析、估值与财务数据由同花顺金融数据 API 提供，美股板块为 Yahoo Finance
           主题/板块 ETF 代理行情，行情可能有延迟。页面内容仅供参考，不构成投资建议。
-          <span className="num block pt-1">版本标记 1218-防闪6</span>
+          <span className="num block pt-1">版本标记 1218-防闪7</span>
         </footer>
       </main>
     </div>
@@ -4642,7 +4805,8 @@ const DetailView = memo(function DetailView(props: {
           <Section title="估值" subtitle="最新估值快照">
             {refStock.assetType !== "fund-etf" && (
               <ValuationTierBanner
-                detail={detail}
+                valuation={detail.valuation}
+                financial={detail.financial}
                 analysis={props.analysis}
                 analysisLoading={props.analysisLoading}
               />
@@ -4704,7 +4868,7 @@ const DetailView = memo(function DetailView(props: {
 
           {/* 稳健推荐与依据：估值与近一年走势下方，五项条件全满足才给分批关注 */}
           <RecommendationSection
-            detail={detail}
+            recommendation={detail.recommendation}
             loading={props.isLoading}
             analysisLoading={props.analysisLoading}
           />
@@ -4716,7 +4880,7 @@ const DetailView = memo(function DetailView(props: {
           <ProfileSections
             part={detailTab}
             refStock={refStock}
-            detail={detail}
+            valuationItem={detail.valuation.item}
             analysis={props.analysis}
             analysisLoading={props.analysisLoading}
           />
@@ -4740,7 +4904,7 @@ const DetailView = memo(function DetailView(props: {
             ) : detail.financial.error ? (
               <SectionError title="财务指标" error={detail.financial.error} />
             ) : (
-              <FinancialView detail={detail} />
+              <FinancialView financial={detail.financial} />
             )}
             <SourceLine
               extra={
@@ -4874,8 +5038,11 @@ function judgmentFromAnalysis(a: Analysis): TierJudgment {
   };
 }
 
-function indicatorValue(detail: Detail, ids: string[]): number | null {
-  for (const ability of detail.financial.abilities) {
+function indicatorValue(
+  financial: Detail["financial"],
+  ids: string[],
+): number | null {
+  for (const ability of financial.abilities) {
     for (const indicator of ability.indicators) {
       if (ids.includes(indicator.indexId) && indicator.value !== null) {
         const value = Number.parseFloat(indicator.value);
@@ -4896,13 +5063,15 @@ const TIER_ORDER: ValuationTier[] = ["低估", "合理", "偏高", "高估"];
 // replaces it. Negative/unsustainable growth never forces a PEG or an
 // automatic tier bump — it falls back to PE/PB absolute levels and says
 // the sector comparison is still missing.
-function preliminaryJudgment(detail: Detail): TierJudgment | null {
+function preliminaryJudgment(
+  detail: Pick<Detail, "valuation" | "financial">,
+): TierJudgment | null {
   const item = detail.valuation.item;
   if (!item) return null;
   const pe = item.peTtm ?? item.peMrq;
   const peLabel = item.peTtm !== null ? "TTM" : "MRQ";
   const pb = item.pbMrq;
-  const profitGrowth = indicatorValue(detail, [
+  const profitGrowth = indicatorValue(detail.financial, [
     "calculate_parent_holder_net_profit_yoy_growth_ratio",
     "net_profit_yoy_growth_ratio",
   ]);
@@ -4950,13 +5119,14 @@ function preliminaryJudgment(detail: Detail): TierJudgment | null {
 }
 
 const ValuationTierBanner = memo(function ValuationTierBanner(props: {
-  detail: Detail;
+  valuation: Detail["valuation"];
+  financial: Detail["financial"];
   analysis: Analysis | null;
   analysisLoading: boolean;
 }) {
   const judgment = props.analysis
     ? judgmentFromAnalysis(props.analysis)
-    : preliminaryJudgment(props.detail);
+    : preliminaryJudgment(props);
   if (!judgment) return null;
   const bg = judgment.tier
     ? TIER_STYLE[judgment.tier].bg
@@ -5020,11 +5190,11 @@ const BASIS_STATUS_STYLE: Record<
 };
 
 const RecommendationSection = memo(function RecommendationSection(props: {
-  detail: Detail;
+  recommendation: Detail["recommendation"];
   loading: boolean;
   analysisLoading: boolean;
 }) {
-  const rec = props.detail.recommendation;
+  const rec = props.recommendation;
   return (
     <Section
       title="稳健推荐与依据"
@@ -5393,7 +5563,7 @@ function ProfileSourceLine(props: { source: string; asOf: string }) {
 const ProfileSections = memo(function ProfileSections(props: {
   part: "sector" | "company";
   refStock: StockRef;
-  detail: Detail;
+  valuationItem: Detail["valuation"]["item"];
   analysis: Analysis | null;
   analysisLoading: boolean;
 }) {
@@ -5423,7 +5593,7 @@ const ProfileSections = memo(function ProfileSections(props: {
   const sector = profile.sector;
   const holders = profile.shareholders;
   const business = profile.mainBusiness;
-  const selfItem = props.detail.valuation.item;
+  const selfItem = props.valuationItem;
   return (
     <>
       {props.part === "sector" && (
@@ -6256,9 +6426,13 @@ const SUMMARY_IDS: { label: string; ids: string[] }[] = [
   { label: "资产负债率", ids: ["assets_debt_ratio"] },
 ];
 
-const FinancialView = memo(function FinancialView({ detail }: { detail: Detail }) {
+const FinancialView = memo(function FinancialView({
+  financial,
+}: {
+  financial: Detail["financial"];
+}) {
   const flat = new Map<string, string | null>();
-  for (const ability of detail.financial.abilities) {
+  for (const ability of financial.abilities) {
     for (const indicator of ability.indicators) {
       flat.set(indicator.indexId, indicator.value);
     }
@@ -6283,7 +6457,7 @@ const FinancialView = memo(function FinancialView({ detail }: { detail: Detail }
           );
         })}
       </dl>
-      {detail.financial.abilities.map((ability) => (
+      {financial.abilities.map((ability) => (
         <div key={ability.ability} className="pt-6">
           <h3 className="text-base font-semibold">
             {ABILITY_NAMES[ability.ability] ?? ability.ability}
