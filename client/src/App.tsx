@@ -860,6 +860,58 @@ function saveUiState(state: Omit<UiState, "ts">) {
   }
 }
 
+// Query-cache persistence (2026-12-18 pass 12, 还是会刷新 after
+// 防闪11): pass 11 proved the page remounts/reloads outside React
+// during the 1-2 minute briefing generation wait (the expanded state
+// reset on landing), and persisted only that one flag. A remount
+// still repainted the whole page: the React Query cache starts empty,
+// so home showed the skeleton, the sector board its skeleton, the
+// briefing card re-seeded from a home payload that predated the new
+// briefing, and the 生成中 state was gone (button back to 生成一期
+// while the job still ran) — together exactly the 页面刷新 the user
+// kept seeing, scroll/tab/expanded restoration notwithstanding. Now
+// the last home payload, each briefing and the sector board persist
+// in localStorage and seed their queries (initialDataUpdatedAt 0, so
+// a background refetch still reconciles immediately): a remount
+// paints the full previous page in the first frame and only changed
+// digits/text update in place. Seeds are this device's own last-seen
+// data, versioned by the key prefix and age-capped; writes skip
+// unchanged payloads so polling never churns storage.
+const QUERY_CACHE_PREFIX = "ge-gu-qc-v1:";
+const lastWrittenQueryCache = new Map<string, string>();
+
+function readQueryCache<T>(key: string, maxAgeMs: number): T | null {
+  try {
+    const raw = localStorage.getItem(QUERY_CACHE_PREFIX + key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { ts?: unknown; data?: unknown };
+    if (
+      typeof parsed.ts !== "number" ||
+      Date.now() - parsed.ts > maxAgeMs ||
+      parsed.data == null
+    ) {
+      return null;
+    }
+    return parsed.data as T;
+  } catch {
+    return null;
+  }
+}
+
+function writeQueryCache(key: string, data: unknown): void {
+  try {
+    const serialized = JSON.stringify(data);
+    if (lastWrittenQueryCache.get(key) === serialized) return;
+    lastWrittenQueryCache.set(key, serialized);
+    localStorage.setItem(
+      QUERY_CACHE_PREFIX + key,
+      JSON.stringify({ ts: Date.now(), data }),
+    );
+  } catch {
+    // Storage unavailable/full: the in-memory cache still works.
+  }
+}
+
 // Small inline spinner for operations that truly wait on the network.
 // Optimistic operations flip their state immediately and only show this
 // as a subtle "saving" hint.
@@ -1497,6 +1549,21 @@ export function App() {
   const home = useQuery({
     queryKey: ["home"],
     queryFn: () => api.getHome({}),
+    // Seed from this device's last home payload (pass 12): a remount
+    // or host reload paints the full page immediately instead of the
+    // skeleton, and the stale seed refetches in the background,
+    // landing through slice-level structural sharing so only moved
+    // slices repaint.
+    initialData: () => {
+      const cached = readQueryCache<Home>("home", 24 * 60 * 60 * 1000);
+      return cached &&
+        Array.isArray(cached.holdings) &&
+        Array.isArray(cached.groups) &&
+        Array.isArray(cached.recent)
+        ? cached
+        : undefined;
+    },
+    initialDataUpdatedAt: 0,
     // Refetch on invalidation (background job finished) only. A focus
     // refetch after the stale window re-rendered the whole page (and
     // could swap badges/briefing under the user's eyes) for data the
@@ -1525,6 +1592,15 @@ export function App() {
   // seen, no later refetch/eviction may bring it back over content.
   const homeEverLoadedRef = useRef(false);
   if (home.data) homeEverLoadedRef.current = true;
+  // Persist the home payload for the next remount's first paint
+  // (pass 12). Optimistic temp groups (negative ids) are transient:
+  // never write a payload carrying one, or a reload would resurrect
+  // a group the server never confirmed.
+  useEffect(() => {
+    const data = home.data;
+    if (!data || data.groups.some((group) => group.id < 0)) return;
+    writeQueryCache("home", data);
+  }, [home.data]);
 
   // 新浪实时行情 codes: every stock on screen (holdings + watchlist
   // groups + recent + the open detail). The query itself lives in the
@@ -2979,7 +3055,7 @@ export function App() {
         <footer className="pt-10 text-xs leading-relaxed text-[var(--dim)]">
           列表与详情头部价格为新浪实时行情（盘中每 4 秒刷新，接口异常时回退同花顺缓存），分析、估值与财务数据由同花顺金融数据 API 提供，美股板块为 Yahoo Finance
           主题/板块 ETF 代理行情，行情可能有延迟。页面内容仅供参考，不构成投资建议。
-          <span className="num block pt-1">版本标记 1218-防闪11 · 构建 12-18 17:08</span>
+          <span className="num block pt-1">版本标记 1218-防闪12 · 构建 12-18 17:10</span>
         </footer>
       </main>
     </div>
@@ -3825,19 +3901,43 @@ function LiveBriefingSection(props: {
   emptyText: string;
   generateLabel?: string;
   expandedStorageKey: string;
+  cacheKey: string;
   queryKey: readonly (string | number)[];
   fetchBriefing: () => Promise<{ briefing: Briefing | null }>;
   generate: () => Promise<BriefingJobResult>;
   initialBriefing: Briefing | null;
 }) {
+  // Seed with the newest briefing this device has seen (pass 12):
+  // the home payload's latestBriefing can predate a briefing that
+  // landed through this card's own query (saveBriefing never
+  // invalidates home), so after a remount the card briefly showed
+  // the previous briefing and swapped text again when its refetch
+  // landed — a second visible refresh. The persisted card cache
+  // wins whenever its id is at least the home seed's.
+  const [seedBriefing] = useState<Briefing | null>(() => {
+    const cached = readQueryCache<Briefing>(
+      props.cacheKey,
+      7 * 24 * 60 * 60 * 1000,
+    );
+    const initial = props.initialBriefing;
+    if (
+      cached &&
+      typeof cached.id === "number" &&
+      typeof cached.body === "string" &&
+      (!initial || cached.id >= initial.id)
+    ) {
+      return cached;
+    }
+    return initial;
+  });
   const briefingQuery = useQuery({
     queryKey: props.queryKey,
     queryFn: props.fetchBriefing,
-    // Seed from the home payload (already on screen) but mark it stale
-    // so a background refetch reconciles a briefing saved while this
-    // card was unmounted; identical content keeps identity below and
-    // renders nothing.
-    initialData: { briefing: props.initialBriefing },
+    // Seed from the home payload / card cache (already on screen) but
+    // mark it stale so a background refetch reconciles a briefing
+    // saved while this card was unmounted; identical content keeps
+    // identity below and renders nothing.
+    initialData: { briefing: seedBriefing },
     initialDataUpdatedAt: 0,
     staleTime: 60 * 1000,
     refetchOnWindowFocus: false,
@@ -3849,12 +3949,61 @@ function LiveBriefingSection(props: {
         : newData,
   });
   const briefing = briefingQuery.data?.briefing ?? null;
-  const [pendingJobId, setPendingJobId] = useState<number | null>(null);
+  // Persist each landed briefing for the next remount's seed.
+  useEffect(() => {
+    if (briefing) writeQueryCache(props.cacheKey, briefing);
+  }, [briefing, props.cacheKey]);
+  // The pending generation job survives a remount (pass 12): without
+  // this, a host reload during the 1-2 minute wait brought the button
+  // back to 生成一期 while the job still ran, and the eventual
+  // landing arrived with no 生成中 state to clear — part of the
+  // refresh feeling. Restoring jobId + start id resumes the poll and
+  // the same landing logic as if nothing remounted.
+  const jobStorageKey = `${props.expandedStorageKey}:job`;
+  const [restoredJob] = useState<{
+    jobId: number;
+    startId: number | null;
+  } | null>(() => {
+    try {
+      const raw = sessionStorage.getItem(jobStorageKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as {
+        jobId?: unknown;
+        startId?: unknown;
+        ts?: unknown;
+      };
+      if (
+        typeof parsed.jobId !== "number" ||
+        typeof parsed.ts !== "number" ||
+        Date.now() - parsed.ts > 10 * 60 * 1000
+      ) {
+        return null;
+      }
+      return {
+        jobId: parsed.jobId,
+        startId: typeof parsed.startId === "number" ? parsed.startId : null,
+      };
+    } catch {
+      return null;
+    }
+  });
+  const clearPersistedJob = useCallback(() => {
+    try {
+      sessionStorage.removeItem(jobStorageKey);
+    } catch {
+      // Storage unavailable: nothing persisted, nothing to clear.
+    }
+  }, [jobStorageKey]);
+  const [pendingJobId, setPendingJobId] = useState<number | null>(
+    restoredJob?.jobId ?? null,
+  );
   const [error, setError] = useState<string | null>(null);
   // Briefing id on screen when generation started; the landing is
   // "done" only when a different id is in the data, which is what
   // makes the generating flip share the content-swap frame.
-  const startBriefingIdRef = useRef<number | null>(null);
+  const startBriefingIdRef = useRef<number | null>(
+    restoredJob?.startId ?? null,
+  );
   const handledJobRef = useRef<number | null>(null);
   const generate = useMutation({
     mutationFn: props.generate,
@@ -3862,6 +4011,18 @@ function LiveBriefingSection(props: {
       if (data.status === "pending" && data.jobId) {
         setError(null);
         setPendingJobId(data.jobId);
+        try {
+          sessionStorage.setItem(
+            jobStorageKey,
+            JSON.stringify({
+              jobId: data.jobId,
+              startId: startBriefingIdRef.current,
+              ts: Date.now(),
+            }),
+          );
+        } catch {
+          // Storage unavailable: generation still works this visit.
+        }
       } else if (data.status === "failed") {
         setError(data.error ?? "简报生成任务启动失败，请重试。");
       }
@@ -3894,6 +4055,7 @@ function LiveBriefingSection(props: {
     handledJobRef.current = job.jobId;
     if (job.status === "failed") {
       setPendingJobId(null);
+      clearPersistedJob();
       setError(job.error ?? "简报生成失败，请重试。");
       return;
     }
@@ -3913,7 +4075,10 @@ function LiveBriefingSection(props: {
     }
     // Safety valve: never leave the button stuck on 生成中… if the
     // new briefing somehow never arrives.
-    const timer = window.setTimeout(() => setPendingJobId(null), 30000);
+    const timer = window.setTimeout(() => {
+      setPendingJobId(null);
+      clearPersistedJob();
+    }, 30000);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobQuery.data]);
@@ -3924,8 +4089,11 @@ function LiveBriefingSection(props: {
   useEffect(() => {
     // Cleanup after the landing frame: generating already derived
     // false above, so clearing pending here changes no pixels.
-    if (landed) setPendingJobId(null);
-  }, [landed]);
+    if (landed) {
+      setPendingJobId(null);
+      clearPersistedJob();
+    }
+  }, [landed, clearPersistedJob]);
   const generating =
     generate.isPending || (pendingJobId !== null && !landed);
   return (
@@ -3950,6 +4118,7 @@ const HoldingsBriefingSection = memo(function HoldingsBriefingSection(props: {
       title="盘前简报"
       emptyText="还没有简报。交易日盘前会定时推送一期到聊天并同步到这里：市场研判、重要资讯、持仓动向三段，没变化的持仓不点名。也可以点「生成一期」现在就生成。"
       expandedStorageKey="ge-gu-briefing-expanded:holdings"
+      cacheKey="briefing:holdings"
       queryKey={["briefing"]}
       fetchBriefing={() => api.getBriefing({})}
       generate={() => api.generateBriefing({})}
@@ -3975,6 +4144,7 @@ const GroupBriefingSection = memo(function GroupBriefingSection(props: {
           : "还没有本组简报。点「生成一期」，按市场研判、重要资讯、组内动向三段梳理隔夜外围和本组股票的重要变化，没变化的不点名。"
       }
       expandedStorageKey={`ge-gu-briefing-expanded:group-${groupId}`}
+      cacheKey={`briefing:group-${groupId}`}
       queryKey={["group-briefing", groupId]}
       fetchBriefing={() => api.getGroupBriefing({ groupId })}
       generate={() => api.generateGroupBriefing({ groupId })}
@@ -4077,7 +4247,12 @@ const BriefingSection = memo(function BriefingSection(props: {
               生成于 {fmtDateTime(briefing.generatedAt)}
               {briefing.source === "scheduled" ? " · 定时推送" : " · 手动生成"}
             </p>
-            <p className="pt-3 text-base leading-relaxed">{briefing.summary}</p>
+            {/* Reserved summary height (pass 12): a landing whose
+                summary is a line shorter/longer used to shift the
+                body and everything below the card in the swap frame. */}
+            <p className="min-h-[5.875rem] pt-3 text-base leading-relaxed">
+              {briefing.summary}
+            </p>
             {expanded && <BriefingBody body={briefing.body} />}
             <button
               type="button"
@@ -4105,7 +4280,17 @@ const BriefingSection = memo(function BriefingSection(props: {
 const BriefingBody = memo(function BriefingBody({ body }: { body: string }) {
   const lines = body.split("\n");
   return (
-    <div className="pt-3 text-base leading-relaxed">
+    // Bounded internal scroll (pass 12): the expanded body used to
+    // take its full text height in page flow, so a landing with a
+    // different-length body moved everything below the card in one
+    // frame — and when the new body was shorter while the user was
+    // scrolled deep into the old one, the page height shrank under
+    // them and scrollTop clamped, yanking the viewport. Real
+    // briefings always exceed this cap, so the card height is now
+    // identical before and after a landing; only the text inside
+    // the window swaps. overscroll-contain keeps the inner scroll
+    // from chaining into the page scroller at its ends.
+    <div className="max-h-[65vh] overflow-y-auto overscroll-contain pr-1 pt-3 text-base leading-relaxed">
       {lines.map((line, index) => {
         const trimmed = line.trim();
         if (!trimmed) return null;
@@ -4175,6 +4360,26 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
   const boards = useQuery({
     queryKey: ["sector-boards"],
     queryFn: () => api.getSectorBoards({ force: false }),
+    // Seed from this device's last board (pass 12) so a remount
+    // paints the tiles immediately instead of the skeleton; the
+    // stale seed refetches in the background and structural sharing
+    // confines any landing to moved tiles. Status is normalized to
+    // done: a persisted pending job belongs to the previous mount.
+    initialData: () => {
+      const cached = readQueryCache<SectorBoardsData>(
+        "sector-boards",
+        24 * 60 * 60 * 1000,
+      );
+      return cached?.board
+        ? {
+            status: "done" as const,
+            jobId: null,
+            board: cached.board,
+            error: null,
+          }
+        : undefined;
+    },
+    initialDataUpdatedAt: 0,
     staleTime: 60 * 1000,
     refetchOnWindowFocus: false,
     // Re-render only when the board data itself changes. Without this,
@@ -4207,6 +4412,7 @@ const SectorBoardsSection = memo(function SectorBoardsSection() {
   useEffect(() => {
     const data = boards.data;
     if (!data) return;
+    if (data.board) writeQueryCache("sector-boards", data);
     if (data.status === "pending" && data.jobId) {
       setPendingJob(data.jobId);
     } else if (data.status === "failed") {
