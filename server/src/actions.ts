@@ -1514,6 +1514,71 @@ export const Actions = {
     },
   }),
 
+  // The briefing card reads through its own small query, NOT getHome
+  // (2026-12-18 pass 8, 点击生成简报数据获取到后还是会刷新）: while the
+  // briefing rode the home payload, its landing replaced home.data
+  // identity and re-rendered the whole App tree behind the card —
+  // slice sharing kept the other sections' props identical, but the
+  // page still repainted on the phone. saveBriefing now invalidates
+  // only ["briefing"], so a landing touches the briefing card alone;
+  // App, holdings, tabs and the sector board never re-render.
+  getBriefing: defineAction({
+    description:
+      "Returns the latest pre-market briefing （市场研判 / 重要资讯 / 持仓动向） or null. The briefing card polls this through its own query so a new briefing landing never re-renders the rest of the home page.",
+    request: z.object({}),
+    response: z.object({ briefing: briefingOut.nullable() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.briefings)
+        .orderBy(desc(schema.briefings.id))
+        .limit(1);
+      const latest = rows[0];
+      return {
+        briefing: latest
+          ? {
+              id: latest.id,
+              title: latest.title,
+              summary: latest.summary,
+              body: latest.body,
+              source: latest.source,
+              generatedAt: latest.generatedAt.toISOString(),
+            }
+          : null,
+      };
+    },
+  }),
+
+  getGroupBriefing: defineAction({
+    description:
+      "Returns the latest briefing for one watchlist （自选） group or null. Read through its own per-group query so a group briefing landing never re-renders the rest of the page.",
+    request: z.object({ groupId: z.number().int().positive() }),
+    response: z.object({ briefing: briefingOut.nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.groupBriefings)
+        .where(eq(schema.groupBriefings.groupId, args.groupId))
+        .orderBy(desc(schema.groupBriefings.id))
+        .limit(1);
+      const latest = rows[0];
+      return {
+        briefing: latest
+          ? {
+              id: latest.id,
+              title: latest.title,
+              summary: latest.summary,
+              body: latest.body,
+              source: "manual",
+              generatedAt: latest.generatedAt.toISOString(),
+            }
+          : null,
+      };
+    },
+  }),
+
   searchStocks: defineAction({
     description:
       "Searches A-share stocks by code or name via 同花顺 ticker search. Returns cached results (24h) or starts a background fetch job to poll with getJob.",
@@ -1968,7 +2033,7 @@ export const Actions = {
 
   generateBriefing: defineAction({
     description:
-      "Starts a background job generating a pre-market briefing in three sections （市场研判 / 重要资讯 / 持仓动向， only holdings with important changes are named) from 同花顺 flash news, notices and quotes. Poll with getJob; the result appears via getHome latestBriefing.",
+      "Starts a background job generating a pre-market briefing in three sections （市场研判 / 重要资讯 / 持仓动向， only holdings with important changes are named) from 同花顺 flash news, notices and quotes. Poll with getJob; the result appears via getBriefing (the briefing card's own query).",
     request: z.object({}),
     response: z.object({
       status: jobStatus,
@@ -2253,7 +2318,7 @@ export const Actions = {
 
   generateGroupBriefing: defineAction({
     description:
-      "Starts a background job generating a briefing scoped to one watchlist （自选） group in three sections （市场研判 / 重要资讯 / 组内动向， only stocks with important changes are named) from 同花顺 flash news, notices and quotes. Poll with getJob; the result appears in getHome groups[].latestBriefing.",
+      "Starts a background job generating a briefing scoped to one watchlist （自选） group in three sections （市场研判 / 重要资讯 / 组内动向， only stocks with important changes are named) from 同花顺 flash news, notices and quotes. Poll with getJob; the result appears via getGroupBriefing (the group briefing card's own query).",
     request: z.object({ groupId: z.number().int().positive() }),
     response: z.object({
       status: jobStatus,
@@ -2533,7 +2598,9 @@ export const Actions = {
         })
         .returning();
       if (args.jobId) await finishJob(ctx, args.jobId, null);
-      ctx.invalidateQueries(["home"]);
+      // Only the briefing card's own query (pass 8): invalidating
+      // ["home"] re-rendered the whole App tree on every landing.
+      ctx.invalidateQueries(["briefing"]);
       return { ok: true, id: inserted?.id ?? 0 };
     },
   }),
@@ -2565,7 +2632,8 @@ export const Actions = {
         })
         .returning();
       await finishJob(ctx, job.id, null);
-      ctx.invalidateQueries(["home"]);
+      // Only this group's briefing query (pass 8, same as saveBriefing).
+      ctx.invalidateQueries(["group-briefing", args.groupId]);
       return { ok: true, id: inserted?.id ?? 0 };
     },
   }),

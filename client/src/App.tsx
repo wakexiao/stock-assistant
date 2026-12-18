@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -1250,8 +1250,6 @@ export function App() {
   const [detailError, setDetailError] = useState<string | null>(null);
   const [pendingDetail, setPendingDetail] = useState<{ jobId: number; ref: StockRef } | null>(null);
   const [pendingPriceJob, setPendingPriceJob] = useState<number | null>(null);
-  const [pendingBriefingJob, setPendingBriefingJob] = useState<number | null>(null);
-  const [briefingError, setBriefingError] = useState<string | null>(null);
   const [analysisData, setAnalysisData] = useState<Analysis | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [pendingAnalysis, setPendingAnalysis] = useState<{ jobId: number; ref: StockRef } | null>(null);
@@ -1292,14 +1290,6 @@ export function App() {
   const [pickerFor, setPickerFor] = useState<StockRef | null>(
     initialUi?.pickerFor ?? null,
   );
-  const [pendingGroupBriefing, setPendingGroupBriefing] = useState<{
-    jobId: number;
-    groupId: number;
-  } | null>(null);
-  const [groupBriefingError, setGroupBriefingError] = useState<{
-    groupId: number;
-    message: string;
-  } | null>(null);
   const [showGroupSort, setShowGroupSort] = useState(false);
   const [groupSortError, setGroupSortError] = useState<string | null>(null);
 
@@ -1464,50 +1454,6 @@ export function App() {
     if (pendingPriceJob !== null) priceRecheckArmed.current = true;
     refreshPrices.mutate(false);
   }
-
-  const generateBriefing = useMutation({
-    mutationFn: () => api.generateBriefing({}),
-    onSuccess: (data) => {
-      if (data.status === "pending" && data.jobId) {
-        setBriefingError(null);
-        setPendingBriefingJob(data.jobId);
-      } else if (data.status === "failed") {
-        setBriefingError(data.error ?? "简报生成任务启动失败，请重试。");
-      }
-    },
-    onError: (error) =>
-      setBriefingError(error instanceof Error ? error.message : String(error)),
-  });
-  const briefingJob = useQuery({
-    queryKey: ["job", pendingBriefingJob ?? 0],
-    queryFn: () => api.getJob({ jobId: pendingBriefingJob as number }),
-    enabled: pendingBriefingJob !== null,
-    refetchInterval: 4000,
-    refetchOnWindowFocus: false,
-    // Job polls must never re-render App on fetchStatus flips; only
-    // the pending→done/failed data transition matters.
-    notifyOnChangeProps: ["data"],
-  });
-  useEffect(() => {
-    const job = briefingJob.data;
-    if (!job || job.status === "pending" || handledJobs.current.has(job.jobId)) return;
-    handledJobs.current.add(job.jobId);
-    setPendingBriefingJob(null);
-    if (job.status === "failed") {
-      setBriefingError(job.error ?? "简报生成失败，请重试。");
-    }
-    // No home invalidation here: saveBriefing already broadcasts
-    // ["home"] from the server when the new briefing lands (manual
-    // generation and the scheduled saveBriefing alike), and
-    // invalidating again from the job poll queued a second refetch
-    // landing right behind the first — two whole-page data landings
-    // per generation, the double-invalidation pass 5 removed from
-    // the price job ("盘前简报生成也会有这个问题", pass 7). A failed
-    // job changed nothing server-side, so it needs no refetch either;
-    // the error above is the whole update. Slice sharing in
-    // shareHomeData confines the one broadcast landing to the
-    // briefing card.
-  }, [briefingJob.data]);
 
   // Group operations are optimistic: the tab/list updates the moment the
   // user taps, the server call only confirms. No home refetch on success,
@@ -1795,25 +1741,6 @@ export function App() {
       });
     },
   });
-  const generateGroupBriefing = useMutation({
-    mutationFn: (groupId: number) => api.generateGroupBriefing({ groupId }),
-    onSuccess: (data, groupId) => {
-      if (data.status === "pending" && data.jobId) {
-        setGroupBriefingError(null);
-        setPendingGroupBriefing({ jobId: data.jobId, groupId });
-      } else if (data.status === "failed") {
-        setGroupBriefingError({
-          groupId,
-          message: data.error ?? "简报生成任务启动失败，请重试。",
-        });
-      }
-    },
-    onError: (error, groupId) =>
-      setGroupBriefingError({
-        groupId,
-        message: error instanceof Error ? error.message : String(error),
-      }),
-  });
   // Reordering is optimistic: the home cache is rearranged immediately and
   // the server persists the same order; a failure resyncs from the server.
   const reorderGroups = useMutation({
@@ -1836,34 +1763,6 @@ export function App() {
       queryClient.invalidateQueries({ queryKey: ["home"] });
     },
   });
-
-  const groupBriefingJob = useQuery({
-    queryKey: ["job", pendingGroupBriefing?.jobId ?? 0],
-    queryFn: () => api.getJob({ jobId: pendingGroupBriefing?.jobId as number }),
-    enabled: pendingGroupBriefing !== null,
-    refetchInterval: 4000,
-    refetchOnWindowFocus: false,
-    // Job polls must never re-render App on fetchStatus flips; only
-    // the pending→done/failed data transition matters.
-    notifyOnChangeProps: ["data"],
-  });
-  useEffect(() => {
-    const job = groupBriefingJob.data;
-    if (!job || job.status === "pending" || handledJobs.current.has(job.jobId)) return;
-    handledJobs.current.add(job.jobId);
-    const groupId = pendingGroupBriefing?.groupId;
-    setPendingGroupBriefing(null);
-    if (job.status === "failed" && groupId !== undefined) {
-      setGroupBriefingError({
-        groupId,
-        message: job.error ?? "简报生成失败，请重试。",
-      });
-    }
-    // No home invalidation here either: saveGroupBriefing broadcasts
-    // ["home"] server-side, and slice sharing confines that landing
-    // to this one group (see the briefing job above, pass 7).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [groupBriefingJob.data, queryClient]);
 
   const search = useMutation({
     mutationFn: (q: string) => api.searchStocks({ q }),
@@ -2299,10 +2198,6 @@ export function App() {
     toggleHolding.mutate(ref);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const generateHoldingsBriefing = useCallback(() => {
-    generateBriefing.mutate();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
   const pickGroupForStock = useCallback((ref: StockRef) => {
     setPickerFor(ref);
   }, []);
@@ -2340,10 +2235,6 @@ export function App() {
   );
   const deleteActiveGroup = useCallback(() => {
     if (activeGroupId !== null) deleteGroup.mutate(activeGroupId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeGroupId]);
-  const generateActiveGroupBriefing = useCallback(() => {
-    if (activeGroupId !== null) generateGroupBriefing.mutate(activeGroupId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeGroupId]);
   const moveActiveGroupMember = useCallback(
@@ -2794,13 +2685,8 @@ export function App() {
               onOpen={openStock}
               onRemove={removeHolding}
             />
-            <BriefingSection
-              title="盘前简报"
-              briefing={home.data?.latestBriefing ?? null}
-              generating={generateBriefing.isPending || pendingBriefingJob !== null}
-              error={briefingError}
-              onGenerate={generateHoldingsBriefing}
-              emptyText="还没有简报。交易日盘前会定时推送一期到聊天并同步到这里：市场研判、重要资讯、持仓动向三段，没变化的持仓不点名。也可以点「生成一期」现在就生成。"
+            <HoldingsBriefingSection
+              initialBriefing={home.data?.latestBriefing ?? null}
             />
             <SectorBoardsSection />
           </>
@@ -2834,17 +2720,6 @@ export function App() {
                 ? groupActionError.message
                 : null
             }
-            briefingGenerating={
-              (generateGroupBriefing.isPending &&
-                generateGroupBriefing.variables === activeGroup.id) ||
-              pendingGroupBriefing?.groupId === activeGroup.id
-            }
-            briefingError={
-              groupBriefingError?.groupId === activeGroup.id
-                ? groupBriefingError.message
-                : null
-            }
-            onGenerateBriefing={generateActiveGroupBriefing}
             onMoveMember={moveActiveGroupMember}
           />
         ) : (
@@ -2860,7 +2735,7 @@ export function App() {
         <footer className="pt-10 text-xs leading-relaxed text-[var(--dim)]">
           列表与详情头部价格为新浪实时行情（盘中每 4 秒刷新，接口异常时回退同花顺缓存），分析、估值与财务数据由同花顺金融数据 API 提供，美股板块为 Yahoo Finance
           主题/板块 ETF 代理行情，行情可能有延迟。页面内容仅供参考，不构成投资建议。
-          <span className="num block pt-1">版本标记 1218-防闪7</span>
+          <span className="num block pt-1">版本标记 1218-防闪8 · 构建 12-18 16:49</span>
         </footer>
       </main>
     </div>
@@ -3338,9 +3213,6 @@ const GroupPanel = memo(function GroupPanel(props: {
   onDelete: () => void;
   deleting: boolean;
   actionError: string | null;
-  briefingGenerating: boolean;
-  briefingError: string | null;
-  onGenerateBriefing: () => void;
   onMoveMember: (thscode: string, direction: -1 | 1) => void;
 }) {
   const { group } = props;
@@ -3563,18 +3435,11 @@ const GroupPanel = memo(function GroupPanel(props: {
         </p>
       </section>
 
-      <BriefingSection
-        title={`「${group.name}」简报分析`}
-        briefing={groupBriefing}
-        generating={props.briefingGenerating}
-        error={props.briefingError}
-        onGenerate={props.onGenerateBriefing}
-        generateLabel={`生成「${group.name}」简报`}
-        emptyText={
-          group.stocks.length === 0
-            ? "组里有股票后，点「生成一期」就能生成针对本组的简报：市场研判、重要资讯、组内动向三段，没变化的股票不点名。"
-            : "还没有本组简报。点「生成一期」，按市场研判、重要资讯、组内动向三段梳理隔夜外围和本组股票的重要变化，没变化的不点名。"
-        }
+      <GroupBriefingSection
+        groupId={group.id}
+        groupName={group.name}
+        stockCount={group.stocks.length}
+        initialBriefing={groupBriefing}
       />
     </>
   );
@@ -3667,6 +3532,179 @@ const HoldingsSection = memo(function HoldingsSection(props: {
   );
 });
 
+// Self-contained briefing card (2026-12-18 pass 8, 点击生成简报数据
+// 获取到后还是会刷新）: pass 7 confined the home-payload landing to
+// the briefing slice, yet the user still saw a refresh the moment the
+// generated briefing arrived. The residuals: (1) the briefing still
+// rode the ["home"] query, so its landing replaced home.data identity
+// and re-rendered the whole App tree (header, tabs, intro, footer)
+// behind the card; (2) the card's height jumped instantly to the new
+// summary/body length, shoving the sector board below it in one frame
+// (plus scroll-anchor compensation) — a whole-region repaint; (3) the
+// 生成中 button/status flip (job poll) and the content swap (server
+// broadcast) were two separate landings seconds apart, each repainting
+// the card. Now the card owns everything: its own small query
+// (["briefing"] / ["group-briefing", id], seeded from the home payload
+// so first paint is unchanged, refetched in the background), its own
+// generate mutation and job poll. App never re-renders for a briefing;
+// holdings/tabs/sector are not even diffed. Generating stays on until
+// the new briefing id is actually in the query data, so the button
+// flip, status clear, text swap and height change land in ONE frame,
+// and BriefingSection animates that height change so the content
+// below glides instead of jumping.
+type BriefingJobResult = {
+  status: "pending" | "done" | "failed";
+  jobId: number | null;
+  error: string | null;
+};
+
+function LiveBriefingSection(props: {
+  title: string;
+  emptyText: string;
+  generateLabel?: string;
+  queryKey: readonly (string | number)[];
+  fetchBriefing: () => Promise<{ briefing: Briefing | null }>;
+  generate: () => Promise<BriefingJobResult>;
+  initialBriefing: Briefing | null;
+}) {
+  const briefingQuery = useQuery({
+    queryKey: props.queryKey,
+    queryFn: props.fetchBriefing,
+    // Seed from the home payload (already on screen) but mark it stale
+    // so a background refetch reconciles a briefing saved while this
+    // card was unmounted; identical content keeps identity below and
+    // renders nothing.
+    initialData: { briefing: props.initialBriefing },
+    initialDataUpdatedAt: 0,
+    staleTime: 60 * 1000,
+    refetchOnWindowFocus: false,
+    notifyOnChangeProps: ["data"],
+    placeholderData: (previous) => previous,
+    structuralSharing: (oldData: unknown, newData: unknown) =>
+      JSON.stringify(oldData) === JSON.stringify(newData)
+        ? oldData
+        : newData,
+  });
+  const briefing = briefingQuery.data?.briefing ?? null;
+  const [pendingJobId, setPendingJobId] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // Briefing id on screen when generation started; the landing is
+  // "done" only when a different id is in the data, which is what
+  // makes the generating flip share the content-swap frame.
+  const startBriefingIdRef = useRef<number | null>(null);
+  const handledJobRef = useRef<number | null>(null);
+  const generate = useMutation({
+    mutationFn: props.generate,
+    onSuccess: (data) => {
+      if (data.status === "pending" && data.jobId) {
+        setError(null);
+        setPendingJobId(data.jobId);
+      } else if (data.status === "failed") {
+        setError(data.error ?? "简报生成任务启动失败，请重试。");
+      }
+    },
+    onError: (err) =>
+      setError(err instanceof Error ? err.message : String(err)),
+  });
+  const onGenerate = useCallback(() => {
+    startBriefingIdRef.current = briefing?.id ?? null;
+    generate.mutate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [briefing?.id]);
+  const jobQuery = useQuery({
+    queryKey: ["job", pendingJobId ?? 0],
+    queryFn: () => api.getJob({ jobId: pendingJobId as number }),
+    enabled: pendingJobId !== null,
+    refetchInterval: 4000,
+    refetchOnWindowFocus: false,
+    notifyOnChangeProps: ["data"],
+  });
+  useEffect(() => {
+    const job = jobQuery.data;
+    if (!job || job.status === "pending" || handledJobRef.current === job.jobId)
+      return;
+    handledJobRef.current = job.jobId;
+    if (job.status === "failed") {
+      setPendingJobId(null);
+      setError(job.error ?? "简报生成失败，请重试。");
+      return;
+    }
+    // Done: the briefing row was written before the job finished, and
+    // saveBriefing already broadcast this card's query key. Refetch
+    // once here as well in case the broadcast raced the poll — the
+    // structural sharing above makes a duplicate landing render
+    // nothing, and pendingJobId stays set until the new id is in the
+    // data, so 生成中… clears in the same frame the text swaps.
+    void briefingQuery.refetch();
+    // Safety valve: never leave the button stuck on 生成中… if the
+    // new briefing somehow never arrives.
+    const timer = window.setTimeout(() => setPendingJobId(null), 30000);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobQuery.data]);
+  const landed =
+    pendingJobId !== null &&
+    briefing !== null &&
+    briefing.id !== startBriefingIdRef.current;
+  useEffect(() => {
+    // Cleanup after the landing frame: generating already derived
+    // false above, so clearing pending here changes no pixels.
+    if (landed) setPendingJobId(null);
+  }, [landed]);
+  const generating =
+    generate.isPending || (pendingJobId !== null && !landed);
+  return (
+    <BriefingSection
+      title={props.title}
+      briefing={briefing}
+      generating={generating}
+      error={error}
+      onGenerate={onGenerate}
+      emptyText={props.emptyText}
+      generateLabel={props.generateLabel}
+    />
+  );
+}
+
+const HoldingsBriefingSection = memo(function HoldingsBriefingSection(props: {
+  initialBriefing: Briefing | null;
+}) {
+  return (
+    <LiveBriefingSection
+      title="盘前简报"
+      emptyText="还没有简报。交易日盘前会定时推送一期到聊天并同步到这里：市场研判、重要资讯、持仓动向三段，没变化的持仓不点名。也可以点「生成一期」现在就生成。"
+      queryKey={["briefing"]}
+      fetchBriefing={() => api.getBriefing({})}
+      generate={() => api.generateBriefing({})}
+      initialBriefing={props.initialBriefing}
+    />
+  );
+});
+
+const GroupBriefingSection = memo(function GroupBriefingSection(props: {
+  groupId: number;
+  groupName: string;
+  stockCount: number;
+  initialBriefing: Briefing | null;
+}) {
+  const { groupId } = props;
+  return (
+    <LiveBriefingSection
+      title={`「${props.groupName}」简报分析`}
+      generateLabel={`生成「${props.groupName}」简报`}
+      emptyText={
+        props.stockCount === 0
+          ? "组里有股票后，点「生成一期」就能生成针对本组的简报：市场研判、重要资讯、组内动向三段，没变化的股票不点名。"
+          : "还没有本组简报。点「生成一期」，按市场研判、重要资讯、组内动向三段梳理隔夜外围和本组股票的重要变化，没变化的不点名。"
+      }
+      queryKey={["group-briefing", groupId]}
+      fetchBriefing={() => api.getGroupBriefing({ groupId })}
+      generate={() => api.generateGroupBriefing({ groupId })}
+      initialBriefing={props.initialBriefing}
+    />
+  );
+});
+
 const BriefingSection = memo(function BriefingSection(props: {
   title: string;
   briefing: Briefing | null;
@@ -3678,6 +3716,47 @@ const BriefingSection = memo(function BriefingSection(props: {
 }) {
   const [expanded, setExpanded] = useState(false);
   const briefing = props.briefing;
+  // Smooth the card's height when a new briefing lands (pass 8): the
+  // summary/body length differs every time, and an instant height jump
+  // shoved everything below the card in one frame — read as a page
+  // refresh even though only the card changed. The layout effect runs
+  // before paint with the new content already in the DOM, so it can
+  // pin the card to its previous height and transition to the new
+  // one; content below glides. Only a briefing-id change animates —
+  // the user's own 展开/收起 stays instant — and reduced-motion users
+  // get the instant swap.
+  const cardRef = useRef<HTMLDivElement>(null);
+  const prevBriefingIdRef = useRef<number | null>(briefing?.id ?? null);
+  const prevCardHeightRef = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const el = cardRef.current;
+    if (!el) return;
+    const newId = briefing?.id ?? null;
+    const prevHeight = prevCardHeightRef.current;
+    const newHeight = el.offsetHeight;
+    if (
+      newId !== prevBriefingIdRef.current &&
+      prevHeight !== null &&
+      Math.abs(newHeight - prevHeight) > 2 &&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      el.style.height = `${prevHeight}px`;
+      el.style.overflow = "hidden";
+      void el.offsetHeight;
+      el.style.transition = "height 320ms ease";
+      el.style.height = `${newHeight}px`;
+      const done = () => {
+        el.style.height = "";
+        el.style.overflow = "";
+        el.style.transition = "";
+        el.removeEventListener("transitionend", done);
+      };
+      el.addEventListener("transitionend", done);
+      window.setTimeout(done, 450);
+    }
+    prevBriefingIdRef.current = newId;
+    prevCardHeightRef.current = newHeight;
+  });
   return (
     <section className="pt-8">
       <div className="flex items-center justify-between gap-3">
@@ -3709,7 +3788,10 @@ const BriefingSection = memo(function BriefingSection(props: {
           )}
         </button>
       </div>
-      <div className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div
+        ref={cardRef}
+        className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4"
+      >
         {props.error && (
           <p role="alert" className="pb-2 text-sm text-[var(--up)]">
             {props.error}
