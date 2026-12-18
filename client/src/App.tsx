@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -3125,7 +3125,7 @@ export function App() {
         <footer className="pt-10 text-xs leading-relaxed text-[var(--dim)]">
           列表与详情头部价格为新浪实时行情（盘中每 4 秒刷新，接口异常时回退同花顺缓存），分析、估值与财务数据由同花顺金融数据 API 提供，美股板块为 Yahoo Finance
           主题/板块 ETF 代理行情，行情可能有延迟。页面内容仅供参考，不构成投资建议。
-          <span className="num block pt-1">版本标记 1218-防闪14 · 构建 12-18 20:26</span>
+          <span className="num block pt-1">版本标记 1218-防闪15 · 构建 12-18 20:37</span>
         </footer>
       </main>
     </div>
@@ -3173,7 +3173,7 @@ function HomeSkeleton() {
       </section>
       <section className="pt-8">
         <h2 className="text-lg font-semibold">盘前简报</h2>
-        <div className="mt-3 h-36 rounded-2xl border border-[var(--border)] bg-[var(--surface)]" />
+        <div className="mt-3 h-52 rounded-2xl border border-[var(--border)] bg-[var(--surface)]" />
       </section>
     </div>
   );
@@ -4272,15 +4272,47 @@ const BriefingSection = memo(function BriefingSection(props: {
     });
   }, [props.expandedStorageKey]);
   const briefing = props.briefing;
-  // No height animation on landing (pass 10): pass 8 transitioned the
-  // card height over 320ms so content below would glide, but every
-  // animation frame re-laid-out and repainted the whole sector board
-  // below in the phone webview — a third of a second of whole-region
-  // repaint the user read as 页面刷新， worse than the one-frame jump
-  // it replaced. The card now takes its new height in the same frame
-  // as the text swap; nothing below is repainted beyond that frame,
-  // and overflow-anchor:none (theme.css) stops the browser from
-  // compensating scrollTop for the height change.
+  // Adaptive summary height (pass 15): pass 13's fixed 6-line summary
+  // window stopped landing jumps but left ~3 lines of blank under a
+  // typical 3-line summary — the user asked for 自适应. The summary
+  // now takes its actual line count (capped, longer scrolls inside).
+  // On a landing the wrapper height transitions from the previous
+  // summary's height to the new natural height over 240ms, so the
+  // content below glides by the line-count difference instead of
+  // jumping in the swap frame; the old briefing stays visible until
+  // the swap and nothing unmounts. Reduced-motion: instant.
+  const summaryWrapRef = useRef<HTMLDivElement | null>(null);
+  const [summaryHeight, setSummaryHeight] = useState<number | null>(null);
+  const prevSummaryRef = useRef<{ id: number; height: number } | null>(null);
+  const briefingId = briefing?.id ?? null;
+  const briefingSummary = briefing?.summary ?? null;
+  useLayoutEffect(() => {
+    const wrap = summaryWrapRef.current;
+    if (!wrap || briefingId === null) return;
+    const natural = wrap.scrollHeight;
+    const prev = prevSummaryRef.current;
+    prevSummaryRef.current = { id: briefingId, height: natural };
+    if (
+      !prev ||
+      prev.id === briefingId ||
+      Math.abs(prev.height - natural) < 1 ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
+    // Pin to the old height before paint, then transition to natural.
+    setSummaryHeight(prev.height);
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => setSummaryHeight(natural));
+    });
+    const done = window.setTimeout(() => setSummaryHeight(null), 300);
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+      window.clearTimeout(done);
+    };
+  }, [briefingId, briefingSummary]);
   return (
     <section className="pt-8">
       <div className="flex items-center justify-between gap-3">
@@ -4321,18 +4353,11 @@ const BriefingSection = memo(function BriefingSection(props: {
             cleared on a landing, moving everything below. */}
         {briefing ? (
           <>
-            {/* Fixed card geometry (pass 13): pass 12 only reserved a
-                minimum summary height, so a landing whose title wrapped
-                to two lines or whose summary ran a line shorter/longer
-                still changed the card height and shoved the sector
-                board below it in the swap frame — reproduced in the
-                probe as a 76px jump of everything under the card,
-                which is the 刷新一下 the user kept seeing. Title is now
-                one truncated line, the summary a fixed-height window
-                (6 lines on phones, 5 on wider screens; longer summaries
-                scroll inside it), and the expanded body a fixed-height
-                window too, so the card height is identical before and
-                after any landing and nothing below the card moves. */}
+            {/* Title stays one truncated line (pass 13) so a wrapping
+                title cannot change the card height on landing. The
+                summary is adaptive (pass 15): actual line count, no
+                reserved blank, capped at 6 lines on phones / 5 wider
+                with internal scroll beyond that. */}
             <h3
               className="h-6 truncate text-base font-semibold"
               title={briefing.title}
@@ -4343,9 +4368,22 @@ const BriefingSection = memo(function BriefingSection(props: {
               生成于 {fmtDateTime(briefing.generatedAt)}
               {briefing.source === "scheduled" ? " · 定时推送" : " · 手动生成"}
             </p>
-            <p className="mt-3 h-[10.5rem] overflow-y-auto overscroll-contain pr-1 text-base leading-relaxed sm:h-[8.75rem]">
-              {briefing.summary}
-            </p>
+            <div
+              ref={summaryWrapRef}
+              className="mt-3 overflow-hidden"
+              style={
+                summaryHeight === null
+                  ? undefined
+                  : {
+                      height: summaryHeight,
+                      transition: "height 240ms ease-out",
+                    }
+              }
+            >
+              <p className="max-h-[10.5rem] overflow-y-auto overscroll-contain pr-1 text-base leading-relaxed sm:max-h-[8.75rem]">
+                {briefing.summary}
+              </p>
+            </div>
             {expanded && <BriefingBody body={briefing.body} />}
             <button
               type="button"
@@ -4357,10 +4395,9 @@ const BriefingSection = memo(function BriefingSection(props: {
             </button>
           </>
         ) : (
-          // Same height as the briefing state above (title + date +
-          // summary window + toggle), so the first briefing landing
-          // does not move anything below the card either.
-          <p className="h-[16rem] overflow-y-auto overscroll-contain text-sm leading-relaxed text-[var(--dim)] sm:h-[14.25rem]">
+          // Adaptive like the briefing state (pass 15): natural
+          // height, no reserved blank window.
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
             {props.generating
               ? "简报生成中，完成后会直接出现在这里。"
               : props.emptyText}
@@ -4376,22 +4413,17 @@ const BriefingSection = memo(function BriefingSection(props: {
 const BriefingBody = memo(function BriefingBody({ body }: { body: string }) {
   const lines = body.split("\n");
   return (
-    // Fixed-height internal scroll (pass 12 bounded, pass 13 fixed):
-    // the expanded body used to take its full text height in page
-    // flow, so a landing with a different-length body moved
-    // everything below the card in one frame — and when the new body
-    // was shorter while the user was scrolled deep into the old one,
-    // the page height shrank under them and scrollTop clamped,
-    // yanking the viewport. max-h still let a short body shrink the
-    // card, so the window height is now exact: identical before and
-    // after any landing, only the text inside swaps.
-    // overscroll-contain keeps the inner scroll from chaining into
-    // the page scroller at its ends.
+    // Bounded internal scroll, adaptive up to the cap (pass 15):
+    // a body shorter than the window no longer leaves blank space
+    // above 收起全文； a typical long body still caps at 65svh, so a
+    // landing while expanded keeps the same height and only the
+    // text inside swaps. overscroll-contain keeps the inner scroll
+    // from chaining into the page scroller at its ends.
     // 65svh, not 65vh (pass 14): vh tracks the phone browser chrome
     // showing/hiding, so the expanded card resized — and everything
     // below it reflowed — whenever the toolbar state changed around
     // a landing. svh is the stable small-viewport height.
-    <div className="mt-3 h-[65svh] overflow-y-auto overscroll-contain pr-1 text-base leading-relaxed">
+    <div className="mt-3 max-h-[65svh] overflow-y-auto overscroll-contain pr-1 text-base leading-relaxed">
       {lines.map((line, index) => {
         const trimmed = line.trim();
         if (!trimmed) return null;
