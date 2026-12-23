@@ -31,6 +31,8 @@ type SectorBoard = NonNullable<
   ApiResponse<typeof api, "getSectorBoards">["board"]
 >;
 type SectorGroupData = SectorBoard["aShare"];
+type NationalTeamData = ApiResponse<typeof api, "getNationalTeamEtf">;
+type NationalTeamGroup = NonNullable<NationalTeamData["data"]>["groups"][number];
 type WatchlistGroup = Home["groups"][number];
 type TabKey = "holdings" | "recent" | number;
 
@@ -604,6 +606,20 @@ function shareSectorData(oldData: unknown, newData: unknown): unknown {
     return oldBoards;
   }
   return { ...newBoards, board };
+}
+
+// 国家队资金 structural sharing (2026-12-23): same rule as the sector
+// board — a refetch whose visible numbers did not move (only the
+// fetchedAt stamp is fresh) keeps the previous object identity, so
+// the card renders nothing at all; a real landing repaints only the
+// digit nodes that changed, inside the card's fixed geometry.
+function shareNationalTeamData(oldData: unknown, newData: unknown): unknown {
+  const oldNt = oldData as NationalTeamData | undefined;
+  const newNt = newData as NationalTeamData;
+  if (!oldNt?.data || !newNt.data) return newNt;
+  const fingerprint = (d: NationalTeamData) =>
+    JSON.stringify({ ...d, data: d.data ? { ...d.data, fetchedAt: null } : null });
+  return fingerprint(oldNt) === fingerprint(newNt) ? oldNt : newNt;
 }
 
 function requestRealtimeRefetch(): Promise<void> {
@@ -3078,6 +3094,7 @@ export function App() {
             <HoldingsBriefingSection
               initialBriefing={homeData?.latestBriefing ?? null}
             />
+            <NationalTeamSection />
             <SectorBoardsSection />
           </>
         ) : effectiveTab === "recent" ? (
@@ -3123,9 +3140,10 @@ export function App() {
         )}
 
         <footer className="pt-10 text-xs leading-relaxed text-[var(--dim)]">
-          列表与详情头部价格为新浪实时行情（盘中每 4 秒刷新，接口异常时回退同花顺缓存），分析、估值与财务数据由同花顺金融数据 API 提供，美股板块为 Yahoo Finance
+          列表与详情头部价格为新浪实时行情（盘中每 4 秒刷新，接口异常时回退同花顺缓存），分析、估值与财务数据由同花顺金融数据 API 提供，国家队资金为沪深交易所公布的宽基 ETF
+          每日总份额与份额变化估算，美股板块为 Yahoo Finance
           主题/板块 ETF 代理行情，行情可能有延迟。页面内容仅供参考，不构成投资建议。
-          <span className="num block pt-1">版本标记 1218-防闪15 · 构建 12-18 20:37</span>
+          <span className="num block pt-1">版本标记 1223-国家队3 · 构建 12-23 19:30</span>
         </footer>
       </main>
     </div>
@@ -4474,6 +4492,727 @@ function loadSectorMarket(): SectorMarket {
     return "a";
   }
 }
+
+// 国家队资金 card (2026-12-23, user request; tabbed fluctuation
+// charts added same day at his follow-up 「分tab波动图」; source
+// switched to SSE/SZSE daily share disclosures the same day at his
+// 「换，先验证交易所直连再改卡片」): daily ETF total-share changes
+// for the six broad-base groups, between the briefing and the sector
+// board on the holdings tab. Six capsule tabs （沪深300 default),
+// each showing that group's daily total-share line chart
+// （近3月/近1年/全部， 66/243/all trading days) with the group's
+// 总份额/近20日/单日 numbers under it (net subscription when prices
+// were available, labeled share change when not); when the history
+// series is unavailable the card falls back to the six-row numbers
+// list and says so — no curve is ever fabricated. Own query (["national-team-etf"]) so a landing
+// never re-renders holdings/briefing/sector; seeded from the
+// retained/persisted payload like the sector board, structural
+// sharing keeps identity when numbers did not move, and the card
+// geometry is fixed (two conclusion lines, tab row, readout row,
+// 176px chart, axis, numbers row, reserved note) with a same-shape
+// placeholder, so tab switches, first load and every landing swap
+// content inside the same box — no height change, no scroll/tab/
+// expanded reset (2026-12-18 anti-flash standard). 口径 is stated on
+// the card: total shares are all holders combined, never labeled
+// 国家队持仓.
+const NATIONAL_TEAM_GROUP_NAMES = [
+  "沪深300",
+  "上证50",
+  "中证500",
+  "中证1000",
+  "创业板",
+  "科创50",
+] as const;
+const NATIONAL_TEAM_PLACEHOLDER: NationalTeamGroup[] =
+  NATIONAL_TEAM_GROUP_NAMES.map((name) => ({
+    name,
+    etfCount: 0,
+    totalSharesYi: 0,
+    dayFlowYi: null,
+    flow20Yi: null,
+    dayShareChangeYi: null,
+    flow20ShareChangeYi: null,
+    historyShares: null,
+  }));
+
+type NationalTeamRange = "3m" | "1y" | "all";
+const NATIONAL_TEAM_RANGES: {
+  key: NationalTeamRange;
+  label: string;
+  points: number;
+}[] = [
+  { key: "3m", label: "近3月", points: 66 },
+  { key: "1y", label: "近1年", points: 243 },
+  { key: "all", label: "全部", points: 0 },
+];
+
+// Selected tab/range survive a host remount via module memory (pass
+// 14 lesson: localStorage alone may not survive on the phone), with
+// localStorage as the across-restart backup. First ever open
+// defaults to 沪深300 / 近3月.
+let retainedNationalTeamGroup: string | null = null;
+let retainedNationalTeamRange: NationalTeamRange | null = null;
+function loadNationalTeamGroup(): string {
+  if (retainedNationalTeamGroup) return retainedNationalTeamGroup;
+  try {
+    const saved = localStorage.getItem("ge-gu-national-team-group");
+    if (
+      saved &&
+      (NATIONAL_TEAM_GROUP_NAMES as readonly string[]).includes(saved)
+    ) {
+      retainedNationalTeamGroup = saved;
+      return saved;
+    }
+  } catch {
+    // Storage unavailable: default tab still works for this visit.
+  }
+  return "沪深300";
+}
+function loadNationalTeamRange(): NationalTeamRange {
+  if (retainedNationalTeamRange) return retainedNationalTeamRange;
+  try {
+    const saved = localStorage.getItem("ge-gu-national-team-range");
+    if (saved === "3m" || saved === "1y" || saved === "all") {
+      retainedNationalTeamRange = saved;
+      return saved;
+    }
+  } catch {
+    // Storage unavailable: default range still works for this visit.
+  }
+  return "3m";
+}
+
+function fmtYiSigned(value: number): string {
+  const sign = value > 0 ? "+" : value < 0 ? "-" : "";
+  return `${sign}${Math.abs(value).toLocaleString("en-US", {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  })}`;
+}
+
+const NationalTeamRow = memo(function NationalTeamRow(props: {
+  name: string;
+  etfCount: number | null;
+  totalSharesYi: number | null;
+  flow20Yi: number | null;
+  dayFlowYi: number | null;
+  emphasis: boolean;
+}) {
+  return (
+    <div className="grid h-9 grid-cols-[minmax(0,1fr)_4.25rem_4.5rem_4rem] items-center gap-x-1.5 border-t border-[var(--border)]">
+      <span
+        className={`min-w-0 truncate text-sm ${props.emphasis ? "font-semibold" : ""}`}
+      >
+        {props.name}
+        {props.etfCount !== null && props.etfCount > 0 && (
+          <span className="pl-1 text-xs font-normal text-[var(--dim)]">
+            {props.etfCount}只
+          </span>
+        )}
+      </span>
+      <span className="num text-right text-sm">
+        {props.totalSharesYi === null
+          ? "--"
+          : props.totalSharesYi.toLocaleString("en-US", {
+              minimumFractionDigits: 1,
+              maximumFractionDigits: 1,
+            })}
+      </span>
+      <span
+        className="num text-right text-sm font-medium"
+        style={{ color: changeColor(props.flow20Yi) }}
+      >
+        {props.flow20Yi === null ? "--" : fmtYiSigned(props.flow20Yi)}
+      </span>
+      <span
+        className="num text-right text-sm"
+        style={{ color: changeColor(props.dayFlowYi) }}
+      >
+        {props.dayFlowYi === null ? "--" : fmtYiSigned(props.dayFlowYi)}
+      </span>
+    </div>
+  );
+});
+
+function fmtSharesYi(value: number): string {
+  return value.toLocaleString("en-US", {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  });
+}
+
+type NationalTeamPoint = { date: string; value: number };
+
+// One group's total-share fluctuation line. Fixed 176px plot box;
+// tab/range switches and data landings only swap the path, labels
+// and readout digits inside it. Sliding a finger across the plot
+// inspects that day (touch-pan-y keeps vertical page scroll); the
+// readout row above the plot is the parent's, fed by onInspect.
+const NationalTeamChart = memo(function NationalTeamChart(props: {
+  points: NationalTeamPoint[];
+  inspect: number | null;
+  onInspect: (index: number | null) => void;
+  ariaLabel: string;
+}) {
+  const { points, inspect, onInspect } = props;
+  const first = points[0];
+  const last = points[points.length - 1];
+  const shownIndex =
+    inspect !== null && inspect >= 0 && inspect < points.length
+      ? inspect
+      : points.length - 1;
+  const shown = points[shownIndex];
+  if (!first || !last || !shown || points.length < 2) {
+    return (
+      <div className="flex h-44 items-center justify-center text-sm text-[var(--dim)]">
+        历史份额数据不足
+      </div>
+    );
+  }
+  let min = Infinity;
+  let max = -Infinity;
+  for (const point of points) {
+    if (point.value < min) min = point.value;
+    if (point.value > max) max = point.value;
+  }
+  const span = max - min || 1;
+  const pad = span * 0.06;
+  const lo = min - pad;
+  const hi = max + pad;
+  const color = last.value >= first.value ? "var(--up)" : "var(--down)";
+  const W = 720;
+  const H = 352;
+  const x = (i: number) => (i / (points.length - 1)) * W;
+  const y = (v: number) => ((hi - v) / (hi - lo)) * H;
+  const line = points
+    .map(
+      (point, i) =>
+        `${i === 0 ? "M" : "L"}${x(i).toFixed(1)},${y(point.value).toFixed(1)}`,
+    )
+    .join(" ");
+  const area = `${line} L${W},${H} L0,${H} Z`;
+  const shownLeftPct = (shownIndex / (points.length - 1)) * 100;
+  const shownTopPct = ((hi - shown.value) / (hi - lo)) * 100;
+
+  function onPointer(event: PointerEvent<HTMLDivElement>) {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const ratio = (event.clientX - rect.left) / rect.width;
+    const index = Math.round(ratio * (points.length - 1));
+    onInspect(Math.max(0, Math.min(points.length - 1, index)));
+  }
+
+  return (
+    <div>
+      <div
+        className="relative h-44 touch-pan-y"
+        role="img"
+        aria-label={props.ariaLabel}
+        onPointerDown={onPointer}
+        onPointerMove={(event) => {
+          if (event.buttons > 0 || event.pointerType === "mouse") {
+            onPointer(event);
+          }
+        }}
+        onPointerLeave={() => onInspect(null)}
+      >
+        <svg
+          viewBox={`0 0 ${W} ${H}`}
+          preserveAspectRatio="none"
+          className="block h-full w-full"
+          aria-hidden="true"
+        >
+          {[0.25, 0.5, 0.75].map((ratio) => (
+            <line
+              key={ratio}
+              x1={0}
+              x2={W}
+              y1={H * ratio}
+              y2={H * ratio}
+              stroke="var(--border)"
+              strokeWidth={1}
+              vectorEffect="non-scaling-stroke"
+            />
+          ))}
+          <path d={area} fill={color} opacity={0.1} />
+          <path
+            d={line}
+            fill="none"
+            stroke={color}
+            strokeWidth={2}
+            vectorEffect="non-scaling-stroke"
+          />
+          <line
+            x1={x(shownIndex)}
+            x2={x(shownIndex)}
+            y1={0}
+            y2={H}
+            stroke="var(--dim)"
+            strokeWidth={1}
+            strokeDasharray="4 4"
+            vectorEffect="non-scaling-stroke"
+          />
+        </svg>
+        {/* Current/inspected point marker as HTML so the stretched
+            SVG cannot squash it into an ellipse. */}
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[var(--surface)]"
+          style={{
+            left: `${shownLeftPct}%`,
+            top: `${shownTopPct}%`,
+            backgroundColor: color,
+          }}
+        />
+        <span className="num pointer-events-none absolute left-0 top-0 rounded bg-[var(--surface)]/70 px-0.5 text-[11px] leading-4 text-[var(--dim)]">
+          {Math.round(max).toLocaleString("en-US")}
+        </span>
+        <span className="num pointer-events-none absolute bottom-0 left-0 rounded bg-[var(--surface)]/70 px-0.5 text-[11px] leading-4 text-[var(--dim)]">
+          {Math.round(min).toLocaleString("en-US")}
+        </span>
+      </div>
+      <div className="num flex h-5 items-center justify-between text-[11px] leading-5 text-[var(--dim)]">
+        <span>{first.date}</span>
+        <span>
+          {points[Math.floor(points.length / 2)]?.date ?? ""}
+        </span>
+        <span>{last.date}</span>
+      </div>
+    </div>
+  );
+});
+
+const NationalTeamSection = memo(function NationalTeamSection() {
+  const queryClient = useQueryClient();
+  const query = useQuery({
+    queryKey: ["national-team-etf"],
+    queryFn: () => api.getNationalTeamEtf({ force: false }),
+    // Seed from the last seen payload (memory, then storage) so a
+    // remount paints the real numbers with their data date instead
+    // of the placeholder; stale seed refetches in the background and
+    // structural sharing confines the landing to moved digits.
+    initialData: () => {
+      const cached = readQueryCache<NationalTeamData>(
+        "national-team-etf-v3",
+        7 * 24 * 60 * 60 * 1000,
+      );
+      return cached?.data ? cached : undefined;
+    },
+    initialDataUpdatedAt: 0,
+    staleTime: 60 * 60 * 1000,
+    refetchOnWindowFocus: false,
+    notifyOnChangeProps: ["data", "error"],
+    structuralSharing: shareNationalTeamData,
+    placeholderData: (previous) => previous,
+  });
+  useEffect(() => {
+    if (query.data?.data) writeQueryCache("national-team-etf-v3", query.data);
+  }, [query.data]);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  useEffect(() => {
+    if (query.data && query.data.error === null) setRefreshError(null);
+  }, [query.data]);
+  const refresh = useMutation({
+    meta: SKIP_AUTO_INVALIDATE,
+    mutationFn: () => api.getNationalTeamEtf({ force: true }),
+    onSuccess: (data) => {
+      // Write straight into the card's query; structural sharing
+      // makes an unchanged landing render nothing. Old numbers stay
+      // visible while the button spins — never cleared.
+      queryClient.setQueryData(["national-team-etf"], data);
+      setRefreshError(data.error);
+    },
+    onError: (error) =>
+      setRefreshError(error instanceof Error ? error.message : String(error)),
+  });
+  const data =
+    query.data?.data ??
+    (retainedQueryData.get("national-team-etf-v3") as NationalTeamData | undefined)
+      ?.data ??
+    null;
+  const error =
+    refreshError ??
+    query.data?.error ??
+    (query.error ? query.error.message : null);
+  const updating = refresh.isPending;
+  const groups = data?.groups ?? NATIONAL_TEAM_PLACEHOLDER;
+  // Conclusion reads the money flow when prices were available and
+  // falls back to the share change (labeled 亿份） when they were not.
+  const total20Value = data?.total20Yi ?? data?.total20ShareChangeYi ?? null;
+  const total20Unit = data?.total20Yi != null ? "亿" : "亿份";
+  const direction =
+    total20Value === null
+      ? ""
+      : total20Value > 0
+        ? "托底申购"
+        : total20Value < 0
+          ? "净流出"
+          : "基本持平";
+  const daySixValue = data?.daySixYi ?? data?.daySixShareChangeYi ?? null;
+  const daySixUnit = data?.daySixYi != null ? "亿" : "亿份";
+  // Tab/range selection is local card state: switching swaps only
+  // the chart path, readout and the numbers row inside the card's
+  // fixed geometry — scroll, briefing expansion and sibling
+  // sections are never touched.
+  const [groupName, setGroupName] = useState<string>(loadNationalTeamGroup);
+  const [range, setRange] = useState<NationalTeamRange>(
+    loadNationalTeamRange,
+  );
+  const [inspect, setInspect] = useState<number | null>(null);
+  const pickGroup = useCallback((name: string) => {
+    retainedNationalTeamGroup = name;
+    try {
+      localStorage.setItem("ge-gu-national-team-group", name);
+    } catch {
+      // Storage unavailable: module memory still holds the choice.
+    }
+    setGroupName(name);
+    setInspect(null);
+  }, []);
+  const pickRange = useCallback((next: NationalTeamRange) => {
+    retainedNationalTeamRange = next;
+    try {
+      localStorage.setItem("ge-gu-national-team-range", next);
+    } catch {
+      // Storage unavailable: module memory still holds the choice.
+    }
+    setRange(next);
+    setInspect(null);
+  }, []);
+  const selected: NationalTeamGroup =
+    groups.find((group) => group.name === groupName) ??
+    groups[0] ?? {
+      name: groupName,
+      etfCount: 0,
+      totalSharesYi: 0,
+      dayFlowYi: null,
+      flow20Yi: null,
+      dayShareChangeYi: null,
+      flow20ShareChangeYi: null,
+      historyShares: null,
+    };
+  const historyDates = data?.historyDates ?? null;
+  const historyShares = selected.historyShares;
+  const hasHistory = historyDates !== null && historyShares !== null;
+  const rangeOption =
+    NATIONAL_TEAM_RANGES.find((option) => option.key === range) ??
+    NATIONAL_TEAM_RANGES[0];
+  const rangePoints = rangeOption?.points ?? 66;
+  const rangeLabel = rangeOption?.label ?? "近3月";
+  const chartPoints = useMemo<NationalTeamPoint[]>(() => {
+    if (!historyDates || !historyShares) return [];
+    const start =
+      rangePoints > 0
+        ? Math.max(0, historyDates.length - rangePoints)
+        : 0;
+    const points: NationalTeamPoint[] = [];
+    for (let i = start; i < historyDates.length; i += 1) {
+      const date = historyDates[i];
+      const value = historyShares[i];
+      if (date && value !== null && value !== undefined) {
+        points.push({ date, value });
+      }
+    }
+    return points;
+  }, [historyDates, historyShares, rangePoints]);
+  const chartFirst = chartPoints[0];
+  const chartLast = chartPoints[chartPoints.length - 1];
+  const chartShown =
+    (inspect !== null ? chartPoints[inspect] : undefined) ?? chartLast;
+  const chartChangePct =
+    chartFirst && chartLast && chartFirst.value > 0
+      ? ((chartLast.value - chartFirst.value) / chartFirst.value) * 100
+      : null;
+  return (
+    <section className="pt-8" aria-label="国家队资金">
+      <div className="flex items-center gap-3">
+        <h2 className="shrink-0 text-lg font-semibold">国家队资金</h2>
+        {/* Status slot: data date normally, error when the last
+            update failed (the date stays in the card footer). Fixed
+            header row, so neither appearance moves anything. */}
+        <span
+          role={error ? "alert" : "status"}
+          title={error ?? undefined}
+          className="min-w-0 flex-1 truncate text-right text-xs"
+          style={{ color: error ? "var(--up)" : "var(--dim)" }}
+        >
+          {error ??
+            (data ? `数据日期 ${fmtTradeDate(data.dataDate)}` : "")}
+        </span>
+        <button
+          type="button"
+          aria-label="刷新国家队资金数据"
+          disabled={updating}
+          onClick={() => refresh.mutate()}
+          className="flex w-[4.5rem] shrink-0 items-center justify-center whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-sm disabled:opacity-60"
+        >
+          {updating ? (
+            <span className="flex items-center gap-1.5 whitespace-nowrap">
+              <Spinner label="国家队资金更新中" /> 更新中
+            </span>
+          ) : (
+            "刷新"
+          )}
+        </button>
+      </div>
+      <div className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+        {/* Two fixed conclusion lines: 20-day six-group trend first
+            (direction is the reliable read), then the latest day
+            with its historical percentile. */}
+        <p className="h-6 truncate text-[15px] leading-6">
+          {data && total20Value !== null ? (
+            <>
+              近20日六大宽基
+              {data.total20Yi != null ? "净申购" : "份额变化"}{" "}
+              <span
+                className="num font-semibold"
+                style={{ color: changeColor(total20Value) }}
+              >
+                {fmtYiSigned(total20Value)}
+                {total20Unit}
+              </span>{" "}
+              · {direction}
+            </>
+          ) : data ? (
+            <>宽基ETF总份额 · 数据日期 {fmtTradeDate(data.dataDate)}</>
+          ) : error ? (
+            <span className="text-[var(--up)]">数据加载失败，点刷新重试</span>
+          ) : (
+            <span className="text-[var(--dim)]">正在加载宽基ETF份额…</span>
+          )}
+        </p>
+        <p className="h-6 truncate text-sm leading-6 text-[var(--dim)]">
+          {data && daySixValue !== null ? (
+            <>
+              最新一日六组{data.daySixYi != null ? "净申购" : "份额变化"}合计{" "}
+              <span
+                className="num font-medium"
+                style={{ color: changeColor(daySixValue) }}
+              >
+                {fmtYiSigned(daySixValue)}
+                {daySixUnit}
+              </span>
+            </>
+          ) : (
+            ""
+          )}
+        </p>
+        {/* Six group capsule tabs; switching swaps only the chart
+            and numbers below, inside fixed geometry. */}
+        <div
+          role="group"
+          aria-label="切换宽基分组"
+          className="mt-3 grid h-9 grid-cols-6 rounded-full border border-[var(--border)] bg-[var(--surface-alt)] p-0.5"
+        >
+          {NATIONAL_TEAM_GROUP_NAMES.map((name) => {
+            const active = name === selected.name;
+            return (
+              <button
+                key={name}
+                type="button"
+                aria-label={`查看${name}总份额波动图`}
+                aria-pressed={active}
+                onClick={() => pickGroup(name)}
+                className="min-h-0 min-w-0 whitespace-nowrap rounded-full px-0 text-[11px] font-semibold tracking-tight sm:text-xs"
+                style={
+                  active
+                    ? {
+                        backgroundColor: "var(--segment-active)",
+                        color: "var(--segment-active-text)",
+                      }
+                    : { color: "var(--dim)" }
+                }
+              >
+                {name}
+              </button>
+            );
+          })}
+        </div>
+        {data !== null && !hasHistory ? (
+          /* Honest degrade: the history series did not arrive, so
+              show the latest numbers list and say the chart data is
+              missing instead of drawing anything invented. The
+              min-height matches the chart block so a later landing
+              with history does not move the sections below. */
+          <div className="mt-2 min-h-[18.25rem]">
+            <div className="grid h-5 grid-cols-[minmax(0,1fr)_4.25rem_4.5rem_4rem] items-center gap-x-1.5 text-[11px] leading-5 text-[var(--dim)]">
+              <span>分组</span>
+              <span className="text-right">总份额</span>
+              <span className="text-right">近20日</span>
+              <span className="text-right">单日</span>
+            </div>
+            {groups.map((group) => (
+              <NationalTeamRow
+                key={group.name}
+                name={group.name}
+                etfCount={group.etfCount}
+                totalSharesYi={group.totalSharesYi}
+                flow20Yi={group.flow20Yi}
+                dayFlowYi={group.dayFlowYi}
+                emphasis={
+                  group.name === "沪深300" || group.name === "上证50"
+                }
+              />
+            ))}
+            <p className="flex h-6 items-center text-xs text-[var(--dim)]">
+              历史份额序列未取到，波动图暂不可用，点刷新重试。
+            </p>
+          </div>
+        ) : (
+          <>
+            {/* Readout (inspected day, else latest) + range switch,
+                one fixed-height row. */}
+            <div className="mt-2 flex h-9 items-center justify-between gap-2">
+              <p className="min-w-0 truncate text-sm leading-9">
+                {chartShown ? (
+                  <>
+                    {inspect !== null && (
+                      <span className="num text-xs text-[var(--dim)]">
+                        {chartShown.date}{" "}
+                      </span>
+                    )}
+                    <span className="num font-semibold">
+                      {fmtSharesYi(chartShown.value)}
+                    </span>
+                    {inspect === null && chartChangePct !== null && (
+                      <span
+                        className="num pl-1.5 text-xs font-medium"
+                        style={{ color: changeColor(chartChangePct) }}
+                      >
+                        {rangeLabel}{" "}
+                        {chartChangePct >= 0 ? "+" : ""}
+                        {chartChangePct.toFixed(1)}%
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-[var(--dim)]">
+                    {error
+                      ? "份额走势加载失败"
+                      : "正在加载份额走势…"}
+                  </span>
+                )}
+              </p>
+              <div
+                role="group"
+                aria-label="切换波动图时间范围"
+                className="flex shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface-alt)] p-0.5"
+              >
+                {NATIONAL_TEAM_RANGES.map((option) => {
+                  const active = option.key === range;
+                  return (
+                    <button
+                      key={option.key}
+                      type="button"
+                      aria-label={`查看${option.label}波动图`}
+                      aria-pressed={active}
+                      onClick={() => pickRange(option.key)}
+                      className="min-h-7 whitespace-nowrap rounded-full px-2 text-xs font-semibold"
+                      style={
+                        active
+                          ? {
+                              backgroundColor: "var(--segment-active)",
+                              color: "var(--segment-active-text)",
+                            }
+                          : { color: "var(--dim)" }
+                      }
+                    >
+                      {option.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            {hasHistory ? (
+              <NationalTeamChart
+                points={chartPoints}
+                inspect={inspect}
+                onInspect={setInspect}
+                ariaLabel={`${selected.name}组ETF总份额${rangeLabel}波动图，从 ${chartFirst?.date ?? ""} 的 ${chartFirst ? fmtSharesYi(chartFirst.value) : ""} 亿份到 ${chartLast?.date ?? ""} 的 ${chartLast ? fmtSharesYi(chartLast.value) : ""} 亿份。在图上滑动可查看每日总份额。`}
+              />
+            ) : (
+              <div>
+                <div className="flex h-44 items-center justify-center text-sm text-[var(--dim)]">
+                  {error ? "数据加载失败，点刷新重试" : "正在加载…"}
+                </div>
+                <div className="h-5" />
+              </div>
+            )}
+            {/* Selected group's numbers under the chart. */}
+            <div className="mt-2 grid h-[3.25rem] grid-cols-3 gap-x-3 border-t border-[var(--border)] pt-2">
+              <div className="min-w-0">
+                <p className="truncate text-[11px] leading-4 text-[var(--dim)]">
+                  总份额（亿份）
+                  {selected.etfCount > 0 && `·${selected.etfCount}只`}
+                </p>
+                <p className="num truncate text-[15px] font-semibold leading-6">
+                  {data ? fmtSharesYi(selected.totalSharesYi) : "--"}
+                </p>
+              </div>
+              <div className="min-w-0">
+                <p className="truncate text-[11px] leading-4 text-[var(--dim)]">
+                  {selected.flow20Yi !== null
+                    ? "近20日净申购"
+                    : "近20日份额变化"}
+                </p>
+                <p
+                  className="num truncate text-[15px] font-semibold leading-6"
+                  style={{
+                    color: changeColor(
+                      data
+                        ? (selected.flow20Yi ?? selected.flow20ShareChangeYi)
+                        : null,
+                    ),
+                  }}
+                >
+                  {data &&
+                  (selected.flow20Yi ?? selected.flow20ShareChangeYi) !==
+                    null
+                    ? `${fmtYiSigned(
+                        selected.flow20Yi ?? selected.flow20ShareChangeYi ?? 0,
+                      )}${selected.flow20Yi !== null ? "亿" : "亿份"}`
+                    : "--"}
+                </p>
+              </div>
+              <div className="min-w-0">
+                <p className="truncate text-[11px] leading-4 text-[var(--dim)]">
+                  {selected.dayFlowYi !== null
+                    ? "单日净申购"
+                    : "单日份额变化"}
+                </p>
+                <p
+                  className="num truncate text-[15px] font-semibold leading-6"
+                  style={{
+                    color: changeColor(
+                      data
+                        ? (selected.dayFlowYi ?? selected.dayShareChangeYi)
+                        : null,
+                    ),
+                  }}
+                >
+                  {data &&
+                  (selected.dayFlowYi ?? selected.dayShareChangeYi) !== null
+                    ? `${fmtYiSigned(
+                        selected.dayFlowYi ?? selected.dayShareChangeYi ?? 0,
+                      )}${selected.dayFlowYi !== null ? "亿" : "亿份"}`
+                    : "--"}
+                </p>
+              </div>
+            </div>
+          </>
+        )}
+        {/* 口径说明 + 来源/日期/单位： reserved height so the note
+            never grows the card when data lands. */}
+        <p className="mt-3 min-h-[3.75rem] text-xs leading-5 text-[var(--dim)]">
+          份额为ETF总份额（全体持有人合计），资金为逐只份额变化×收盘价估算，不等同于国家队买卖；沪深300/上证50组国家队占比高，参考意义最大。
+        </p>
+        <p className="h-5 truncate text-xs leading-5 text-[var(--dim)]">
+          来源 沪深交易所每日份额
+          {data ? ` · 数据日期 ${fmtTradeDate(data.dataDate)}` : ""}
+        </p>
+      </div>
+    </section>
+  );
+});
 
 const SectorBoardsSection = memo(function SectorBoardsSection() {
   const queryClient = useQueryClient();

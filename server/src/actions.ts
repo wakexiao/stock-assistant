@@ -1,7 +1,8 @@
 // 炒股小助手 actions. Market data comes from the 同花顺金融数据 API, except
 // list/header prices, which poll Sina's public quote endpoint for
 // near-real-time updates (see getRealtimeQuotes; 同花顺 cache is the
-// fallback). The
+// fallback), and the 国家队资金 card, which sums the SSE/SZSE public
+// daily ETF share disclosures server-side (see getNationalTeamEtf). The
 // credential lives in Muse secure storage behind a helper only the user's
 // agent can run, so fetches go through ctx.agent.spawnTask: the agent runs a
 // generated script that calls the helper and saves the real payload back
@@ -1402,6 +1403,726 @@ async function fetchSinaQuotes(
   }
 }
 
+// ---- 国家队资金 (2026-12-23, user request; source switched to the
+// exchanges the same day at his 「换，先验证交易所直连再改卡片」) ----
+// Second-layer 国家队 data: daily ETF total-share changes for the six
+// broad-base groups （沪深300 / 上证50 / 中证500 / 中证1000 / 创业板 /
+// 科创50; 19 ETFs, composition verified against the previous source's
+// grouping). Shares now come straight from the exchanges' public
+// daily disclosures, fetched server-side (no credential, like the
+// Sina quote fetch):
+// - SSE: query.sse.com.cn commonQuery ETF规模 table (STAT_DATE /
+//   SEC_CODE / TOT_VOL in 万份； needs an sse.com.cn Referer). The
+//   securityCode parameter is ignored, so the full table is fetched
+//   (pageSize 2000) and filtered by SEC_CODE here.
+// - SZSE: szse.cn ShowReport catalog 1945, one request per ETF
+//   (dqgm in 万份 with thousands separators; needs an szse.cn
+//   Referer), concurrency capped at 3.
+// Verified 2026-12-23 evening: SSE STAT_DATE 2026-12-22, and the six
+// group totals summed from the 19 exchange values matched the
+// previous source's 2026-12-22 totals exactly (diff 0.00亿份 per
+// group). One trap found in that verification: SZSE's subname date
+// label rolls to the current calendar day in the evening while dqgm
+// still holds the previous clearing day's values (label 2026-12-23,
+// values summing to the 2026-12-22 totals), so the label is never
+// trusted as the data date — SSE's STAT_DATE is the data date, and
+// consistency guards (below) refuse to settle a mixed-date snapshot.
+// History: the 771-day daily series accumulated under the previous
+// source is kept as the base in the meta table
+// (national_team_history_v1: dates + per-group shares/flows + the
+// latest per-ETF snapshot). One-time seeding on first run after the
+// switch reads the legacy gjdrb cache and/or its public series.json
+// (the only remaining gjdrb read; it also supplies the historical
+// daily flows the 20-day sum needs, validated by composition and by
+// overlap against the legacy cache). After seeding, each new trading
+// day's exchange snapshot is appended (deduped by date); the
+// exchanges only serve the current snapshot, so a weekday-morning
+// scheduled refresh plus on-open fetches keep the series gap-free.
+// Flows are self-computed per ETF: Σ Δshares × that day's close
+// (Sina quotes; prevClose only when a Sina daily-K check proves the
+// quote date is the next trading day after the share date). Per-ETF
+// matters: within 中证500 the three ETFs trade at ~6.5/2.6/3.7 yuan,
+// so a group-average price can flip the sign of the day flow
+// (2026-12-22 group Δshares +1.98亿份 but true flow -15.5亿）. When
+// prices or the previous per-ETF snapshot are unavailable the flow
+// is null and the card shows the share change instead, labeled —
+// numbers are never invented. The old 46-ETF day total + historical
+// percentile cannot be computed from the exchange口径， so the
+// conclusion line now shows the six-group day sum. 口径： total
+// shares are ALL holders combined and money figures are
+// share-change × close estimates, so the card must never present
+// them as 国家队持仓/买卖 itself.
+const NATIONAL_TEAM_SSE_URL =
+  "https://query.sse.com.cn/commonQuery.do?isPagination=true&pageHelp.pageSize=2000&pageHelp.pageNo=1&pageHelp.beginPage=1&pageHelp.cacheSize=1&pageHelp.endPage=5&sqlId=COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L&fundType=1";
+const nationalTeamSzseUrl = (code: string) =>
+  `https://www.szse.cn/api/report/ShowReport/data?SHOWTYPE=JSON&CATALOGID=1945&TABKEY=tab1&PAGENO=1&txtQueryKeyAndJC=${code}`;
+// One-time history seed only (see block comment); never read again
+// once the history store is seeded.
+const NATIONAL_TEAM_SEED_SERIES_URL =
+  "https://www.gjdrb.com/guojiadui/data/series.json";
+const NATIONAL_TEAM_HISTORY_KEY = "national_team_history_v1";
+const NATIONAL_TEAM_LEGACY_CACHE_KEY = "national_team_etf_v2";
+// Failed/mixed attempts retry at most this often on open (manual
+// 刷新 and the weekday scheduled refresh bypass it), so an exchange
+// outage or the evening mixed-date window never hammers the source.
+const NATIONAL_TEAM_ATTEMPT_THROTTLE_MS = 2 * 60 * 60 * 1000;
+
+type NationalTeamEtf = { code: string; exchange: "SH" | "SZ" };
+const NATIONAL_TEAM_GROUPS: { name: string; etfs: NationalTeamEtf[] }[] = [
+  {
+    name: "沪深300",
+    etfs: [
+      { code: "510300", exchange: "SH" },
+      { code: "510310", exchange: "SH" },
+      { code: "510330", exchange: "SH" },
+      { code: "159919", exchange: "SZ" },
+    ],
+  },
+  {
+    name: "上证50",
+    etfs: [
+      { code: "510050", exchange: "SH" },
+      { code: "510100", exchange: "SH" },
+    ],
+  },
+  {
+    name: "中证500",
+    etfs: [
+      { code: "510500", exchange: "SH" },
+      { code: "159922", exchange: "SZ" },
+      { code: "512500", exchange: "SH" },
+    ],
+  },
+  {
+    name: "中证1000",
+    etfs: [
+      { code: "512100", exchange: "SH" },
+      { code: "560010", exchange: "SH" },
+      { code: "159845", exchange: "SZ" },
+      { code: "159629", exchange: "SZ" },
+    ],
+  },
+  {
+    name: "创业板",
+    etfs: [
+      { code: "159915", exchange: "SZ" },
+      { code: "159952", exchange: "SZ" },
+      { code: "159977", exchange: "SZ" },
+    ],
+  },
+  {
+    name: "科创50",
+    etfs: [
+      { code: "588000", exchange: "SH" },
+      { code: "588080", exchange: "SH" },
+      { code: "588050", exchange: "SH" },
+    ],
+  },
+];
+const NATIONAL_TEAM_ETFS: NationalTeamEtf[] = NATIONAL_TEAM_GROUPS.flatMap(
+  (group) => group.etfs,
+);
+
+const nationalTeamGroup = z.object({
+  name: z.string(),
+  etfCount: z.number(),
+  // 亿份， summed from the exchanges' per-ETF 万份 disclosures.
+  totalSharesYi: z.number(),
+  // 亿元， Σ per-ETF Δshares × close; null when prices or the
+  // previous per-ETF snapshot are unavailable (card then shows the
+  // share change, labeled 亿份）.
+  dayFlowYi: z.number().nullable(),
+  flow20Yi: z.number().nullable(),
+  dayShareChangeYi: z.number().nullable(),
+  flow20ShareChangeYi: z.number().nullable(),
+  // Daily total shares （亿份） aligned with historyDates, oldest
+  // first (seeded history base + exchange-appended days).
+  historyShares: z.array(z.number().nullable()).nullable(),
+});
+const nationalTeamPayload = z.object({
+  // yyyy-mm-dd, the trading day the shares belong to (SSE STAT_DATE).
+  dataDate: z.string(),
+  groups: z.array(nationalTeamGroup),
+  historyDates: z.array(z.string()).nullable(),
+  // Six-group sums; null when any group's flow is null (the share
+  // change sum is served alongside as the honest fallback).
+  total20Yi: z.number().nullable(),
+  total20ShareChangeYi: z.number().nullable(),
+  daySixYi: z.number().nullable(),
+  daySixShareChangeYi: z.number().nullable(),
+  source: z.string(),
+});
+type NationalTeamPayload = z.infer<typeof nationalTeamPayload>;
+
+// Persistent history store in the meta table. flows[i] is the
+// estimated net subscription （亿元） on dates[i] (seeded historical
+// flows, then self-computed per-ETF); snapshot is the latest settled
+// per-ETF share set, the base for the next day's Δshares.
+const nationalTeamHistoryStore = z.object({
+  seeded: z.boolean(),
+  dates: z.array(z.string()),
+  groups: z.record(
+    z.string(),
+    z.object({
+      shares: z.array(z.number().nullable()),
+      flows: z.array(z.number().nullable()),
+    }),
+  ),
+  snapshot: z
+    .object({
+      date: z.string(),
+      sharesByCode: z.record(z.string(), z.number()),
+      closeByCode: z.record(z.string(), z.number().nullable()),
+    })
+    .nullable(),
+  lastAttemptAt: z.string().nullable(),
+  settledAt: z.string().nullable(),
+});
+type NationalTeamHistoryStore = z.infer<typeof nationalTeamHistoryStore>;
+
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+async function fetchJsonWithTimeout(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { headers, signal: controller.signal });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return (await response.json()) as unknown;
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      throw new Error("请求超时");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const EXCHANGE_HEADERS = {
+  "User-Agent":
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+  Accept: "application/json",
+};
+
+type ExchangeSnapshot = {
+  // SSE STAT_DATE, the authoritative share date.
+  dataDate: string;
+  // SZSE subname label (rolls ahead of the values in the evening;
+  // only used as a staleness signal, never as the data date).
+  szLabelDate: string | null;
+  sharesByCode: Record<string, number>;
+  groupTotals: Record<string, number>;
+};
+
+async function fetchSseShares(): Promise<{
+  dataDate: string;
+  sharesByCode: Record<string, number>;
+}> {
+  const raw = await fetchJsonWithTimeout(
+    NATIONAL_TEAM_SSE_URL,
+    { ...EXCHANGE_HEADERS, Referer: "https://www.sse.com.cn/" },
+    25000,
+  );
+  const rows = (
+    raw as { pageHelp?: { data?: unknown } } | null
+  )?.pageHelp?.data;
+  if (!Array.isArray(rows)) throw new Error("上交所返回结构变化");
+  const wanted = new Set(
+    NATIONAL_TEAM_ETFS.filter((etf) => etf.exchange === "SH").map(
+      (etf) => etf.code,
+    ),
+  );
+  const sharesByCode: Record<string, number> = {};
+  let dataDate: string | null = null;
+  for (const row of rows as Record<string, unknown>[]) {
+    const code = typeof row.SEC_CODE === "string" ? row.SEC_CODE : "";
+    if (!wanted.has(code)) continue;
+    const statDate = typeof row.STAT_DATE === "string" ? row.STAT_DATE : "";
+    const totVol = Number.parseFloat(String(row.TOT_VOL ?? ""));
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(statDate)) {
+      throw new Error("上交所数据日期异常");
+    }
+    if (!Number.isFinite(totVol) || totVol <= 0) {
+      throw new Error(`上交所 ${code} 份额异常`);
+    }
+    if (dataDate !== null && dataDate !== statDate) {
+      throw new Error("上交所各ETF数据日期不一致");
+    }
+    dataDate = statDate;
+    sharesByCode[code] = totVol / 10000; // 万份 -> 亿份
+  }
+  if (dataDate === null || Object.keys(sharesByCode).length !== wanted.size) {
+    throw new Error("上交所份额表缺少目标ETF");
+  }
+  return { dataDate, sharesByCode };
+}
+
+async function fetchSzseShares(): Promise<{
+  labelDate: string | null;
+  sharesByCode: Record<string, number>;
+}> {
+  const codes = NATIONAL_TEAM_ETFS.filter(
+    (etf) => etf.exchange === "SZ",
+  ).map((etf) => etf.code);
+  const sharesByCode: Record<string, number> = {};
+  let labelDate: string | null = null;
+  // One request per ETF on SZSE; cap concurrency at 3.
+  for (let i = 0; i < codes.length; i += 3) {
+    const batch = codes.slice(i, i + 3);
+    const results = await Promise.all(
+      batch.map(async (code) => {
+        const raw = await fetchJsonWithTimeout(
+          nationalTeamSzseUrl(code),
+          { ...EXCHANGE_HEADERS, Referer: "https://www.szse.cn/" },
+          20000,
+        );
+        const first = Array.isArray(raw) ? (raw[0] as Record<string, unknown>) : null;
+        const metadata = first?.metadata as Record<string, unknown> | undefined;
+        const data = first?.data;
+        const row = Array.isArray(data)
+          ? (data[0] as Record<string, unknown> | undefined)
+          : undefined;
+        const dqgm = Number.parseFloat(
+          String(row?.dqgm ?? "").replace(/,/g, ""),
+        );
+        if (!Number.isFinite(dqgm) || dqgm <= 0) {
+          throw new Error(`深交所 ${code} 份额异常`);
+        }
+        const subname =
+          typeof metadata?.subname === "string" ? metadata.subname : null;
+        return { code, sharesYi: dqgm / 10000, subname };
+      }),
+    );
+    for (const result of results) {
+      sharesByCode[result.code] = result.sharesYi;
+      if (
+        result.subname &&
+        /^\d{4}-\d{2}-\d{2}$/.test(result.subname) &&
+        (labelDate === null || result.subname < labelDate)
+      ) {
+        labelDate = result.subname;
+      }
+    }
+  }
+  if (Object.keys(sharesByCode).length !== codes.length) {
+    throw new Error("深交所份额缺少目标ETF");
+  }
+  return { labelDate, sharesByCode };
+}
+
+async function fetchExchangeSnapshot(): Promise<{
+  snapshot: ExchangeSnapshot | null;
+  error: string | null;
+}> {
+  try {
+    const [sse, szse] = await Promise.all([
+      fetchSseShares(),
+      fetchSzseShares(),
+    ]);
+    const sharesByCode = { ...sse.sharesByCode, ...szse.sharesByCode };
+    const groupTotals: Record<string, number> = {};
+    for (const group of NATIONAL_TEAM_GROUPS) {
+      let total = 0;
+      for (const etf of group.etfs) {
+        const shares = sharesByCode[etf.code];
+        if (shares === undefined) throw new Error(`缺少 ${etf.code} 份额`);
+        total += shares;
+      }
+      groupTotals[group.name] = round2(total);
+    }
+    return {
+      snapshot: {
+        dataDate: sse.dataDate,
+        szLabelDate: szse.labelDate,
+        sharesByCode,
+        groupTotals,
+      },
+      error: null,
+    };
+  } catch (error) {
+    return {
+      snapshot: null,
+      error: `交易所份额请求失败：${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+// Close price per ETF on the share date, from Sina (the space's
+// existing quote source). Quote date == share date: price is the
+// close (shares only publish after the close). Quote date after the
+// share date: prevClose is the share date's close only if the quote
+// date is the very next trading day, proven with one daily-K lookup
+// (510300) instead of assuming calendar adjacency. Anything else
+// yields nulls and the card falls back to share changes.
+async function fetchEtfCloses(
+  dataDate: string,
+): Promise<Record<string, number | null>> {
+  const closes: Record<string, number | null> = {};
+  for (const etf of NATIONAL_TEAM_ETFS) closes[etf.code] = null;
+  const { quotes } = await fetchSinaQuotes(
+    NATIONAL_TEAM_ETFS.map((etf) => `${etf.code}.${etf.exchange}`),
+  );
+  const byCode = new Map<string, RealtimeQuote>();
+  for (const quote of quotes) byCode.set(quote.thscode.slice(0, 6), quote);
+  const reference = byCode.get("510300");
+  if (!reference) return closes;
+  let usePrevClose: boolean | null = null;
+  if (reference.date === dataDate) {
+    usePrevClose = false;
+  } else if (reference.date > dataDate) {
+    try {
+      const raw = await fetchJsonWithTimeout(
+        "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=sh510300&scale=240&ma=no&datalen=10",
+        { Referer: "https://finance.sina.com.cn/", "User-Agent": "Mozilla/5.0" },
+        8000,
+      );
+      const days = Array.isArray(raw)
+        ? (raw as Record<string, unknown>[]).map((row) => String(row.day ?? ""))
+        : [];
+      const idx = days.indexOf(reference.date);
+      if (idx > 0 && days[idx - 1] === dataDate) usePrevClose = true;
+    } catch {
+      usePrevClose = null;
+    }
+  }
+  if (usePrevClose === null) return closes;
+  for (const etf of NATIONAL_TEAM_ETFS) {
+    const quote = byCode.get(etf.code);
+    if (!quote || quote.date !== reference.date) continue;
+    const close = usePrevClose ? quote.prevClose : quote.price;
+    if (Number.isFinite(close) && close > 0) closes[etf.code] = close;
+  }
+  return closes;
+}
+
+// ---- one-time history seeding (legacy cache / series.json) ----
+type NationalTeamSeed = {
+  dates: string[];
+  groups: Record<
+    string,
+    { shares: (number | null)[]; flows: (number | null)[] }
+  >;
+};
+
+function validSeedDates(dates: unknown): dates is string[] {
+  return (
+    Array.isArray(dates) &&
+    dates.length >= 30 &&
+    dates.every(
+      (d, i) =>
+        typeof d === "string" &&
+        /^\d{4}-\d{2}-\d{2}$/.test(d) &&
+        (i === 0 || (dates[i - 1] as string) < d),
+    )
+  );
+}
+
+async function readLegacySeed(ctx: Ctx): Promise<NationalTeamSeed | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.meta)
+    .where(eq(schema.meta.key, NATIONAL_TEAM_LEGACY_CACHE_KEY))
+    .limit(1);
+  if (!rows[0]) return null;
+  try {
+    const parsed = JSON.parse(rows[0].value) as {
+      payload?: {
+        historyDates?: unknown;
+        groups?: { name?: unknown; historyShares?: unknown }[];
+      };
+    };
+    const dates = parsed.payload?.historyDates;
+    if (!validSeedDates(dates)) return null;
+    const groups: NationalTeamSeed["groups"] = {};
+    for (const group of NATIONAL_TEAM_GROUPS) {
+      const entry = parsed.payload?.groups?.find(
+        (g) => g.name === group.name,
+      );
+      const shares = entry?.historyShares;
+      if (!Array.isArray(shares) || shares.length !== dates.length) {
+        return null;
+      }
+      groups[group.name] = {
+        shares: shares.map((value) =>
+          typeof value === "number" && Number.isFinite(value) && value > 0
+            ? round2(value)
+            : null,
+        ),
+        flows: dates.map(() => null),
+      };
+    }
+    return { dates, groups };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchSeriesSeed(): Promise<NationalTeamSeed | null> {
+  try {
+    const raw = (await fetchJsonWithTimeout(
+      NATIONAL_TEAM_SEED_SERIES_URL,
+      { ...EXCHANGE_HEADERS },
+      10000,
+    )) as { dates?: unknown; groups?: Record<string, unknown> } | null;
+    const dates = raw?.dates;
+    if (!validSeedDates(dates) || !raw?.groups) return null;
+    const groups: NationalTeamSeed["groups"] = {};
+    for (const group of NATIONAL_TEAM_GROUPS) {
+      const entry = raw.groups[group.name] as
+        | { shares?: unknown; flow?: unknown; codes?: unknown }
+        | undefined;
+      // Composition must match ours exactly, or the seeded history
+      // would silently describe a different basket.
+      const codes = Array.isArray(entry?.codes)
+        ? entry.codes.map((code) => String(code)).sort()
+        : [];
+      const ours = group.etfs.map((etf) => etf.code).sort();
+      if (JSON.stringify(codes) !== JSON.stringify(ours)) return null;
+      if (
+        !Array.isArray(entry?.shares) ||
+        entry.shares.length !== dates.length ||
+        !Array.isArray(entry?.flow) ||
+        entry.flow.length !== dates.length
+      ) {
+        return null;
+      }
+      groups[group.name] = {
+        shares: entry.shares.map((value) =>
+          typeof value === "number" && Number.isFinite(value) && value > 0
+            ? round2(value)
+            : null,
+        ),
+        flows: entry.flow.map((value) =>
+          typeof value === "number" && Number.isFinite(value)
+            ? round2(value)
+            : null,
+        ),
+      };
+    }
+    return { dates, groups };
+  } catch {
+    return null;
+  }
+}
+
+// Prefer the series seed (it carries historical daily flows); fall
+// back to the legacy cache (shares only) when the series is
+// unreachable or disagrees with the cache at the cache's tail date.
+async function fetchNationalTeamSeed(
+  ctx: Ctx,
+): Promise<NationalTeamSeed | null> {
+  const [legacy, series] = await Promise.all([
+    readLegacySeed(ctx),
+    fetchSeriesSeed(),
+  ]);
+  if (series && legacy) {
+    const legacyTail = legacy.dates[legacy.dates.length - 1] ?? "";
+    const idx = series.dates.indexOf(legacyTail);
+    if (idx < 0) return legacy;
+    for (const group of NATIONAL_TEAM_GROUPS) {
+      const legacyValue =
+        legacy.groups[group.name]?.shares[legacy.dates.length - 1];
+      const seriesValue = series.groups[group.name]?.shares[idx];
+      if (
+        legacyValue === null ||
+        legacyValue === undefined ||
+        seriesValue === null ||
+        seriesValue === undefined ||
+        Math.abs(legacyValue - seriesValue) > 0.05
+      ) {
+        return legacy;
+      }
+    }
+    return series;
+  }
+  return series ?? legacy;
+}
+
+function storeFromSeed(seed: NationalTeamSeed): NationalTeamHistoryStore {
+  return {
+    seeded: true,
+    dates: seed.dates,
+    groups: seed.groups,
+    snapshot: null,
+    lastAttemptAt: null,
+    settledAt: null,
+  };
+}
+
+// Merge a seed under a store that started accumulating from the
+// exchanges before seeding succeeded: seed-only dates are prepended,
+// overlapping dates keep the exchange-sourced shares and only fill
+// missing flows. Returns null when overlap values disagree.
+function mergeSeedIntoStore(
+  store: NationalTeamHistoryStore,
+  seed: NationalTeamSeed,
+): NationalTeamHistoryStore | null {
+  const storeIndex = new Map(store.dates.map((date, i) => [date, i]));
+  for (let i = 0; i < seed.dates.length; i += 1) {
+    const date = seed.dates[i] ?? "";
+    const existing = storeIndex.get(date);
+    if (existing === undefined) continue;
+    for (const group of NATIONAL_TEAM_GROUPS) {
+      const seedValue = seed.groups[group.name]?.shares[i];
+      const storeValue = store.groups[group.name]?.shares[existing];
+      if (
+        seedValue !== null &&
+        seedValue !== undefined &&
+        storeValue !== null &&
+        storeValue !== undefined &&
+        Math.abs(seedValue - storeValue) > 0.05
+      ) {
+        return null;
+      }
+    }
+  }
+  const dates: string[] = [];
+  const groups: NationalTeamHistoryStore["groups"] = {};
+  for (const group of NATIONAL_TEAM_GROUPS) {
+    groups[group.name] = { shares: [], flows: [] };
+  }
+  const push = (
+    date: string,
+    pick: (
+      groupName: string,
+    ) => { shares: number | null; flows: number | null },
+  ) => {
+    dates.push(date);
+    for (const group of NATIONAL_TEAM_GROUPS) {
+      const values = pick(group.name);
+      groups[group.name]?.shares.push(values.shares);
+      groups[group.name]?.flows.push(values.flows);
+    }
+  };
+  for (let i = 0; i < seed.dates.length; i += 1) {
+    const date = seed.dates[i] ?? "";
+    if (storeIndex.has(date)) continue;
+    push(date, (name) => ({
+      shares: seed.groups[name]?.shares[i] ?? null,
+      flows: seed.groups[name]?.flows[i] ?? null,
+    }));
+  }
+  for (let i = 0; i < store.dates.length; i += 1) {
+    const date = store.dates[i] ?? "";
+    const seedIdx = seed.dates.indexOf(date);
+    push(date, (name) => ({
+      shares: store.groups[name]?.shares[i] ?? null,
+      flows:
+        store.groups[name]?.flows[i] ??
+        (seedIdx >= 0 ? (seed.groups[name]?.flows[seedIdx] ?? null) : null),
+    }));
+  }
+  return { ...store, seeded: true, dates, groups };
+}
+
+async function readNationalTeamStore(
+  ctx: Ctx,
+): Promise<NationalTeamHistoryStore | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.meta)
+    .where(eq(schema.meta.key, NATIONAL_TEAM_HISTORY_KEY))
+    .limit(1);
+  if (!rows[0]) return null;
+  try {
+    const parsed = nationalTeamHistoryStore.safeParse(
+      JSON.parse(rows[0].value),
+    );
+    if (!parsed.success || parsed.data.dates.length === 0) return null;
+    return parsed.data;
+  } catch {
+    return null;
+  }
+}
+
+async function writeNationalTeamStore(
+  ctx: Ctx,
+  store: NationalTeamHistoryStore,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const value = JSON.stringify(store);
+  await db
+    .insert(schema.meta)
+    .values({ key: NATIONAL_TEAM_HISTORY_KEY, value })
+    .onConflictDoUpdate({ target: schema.meta.key, set: { value } });
+}
+
+function nationalTeamPayloadFromStore(
+  store: NationalTeamHistoryStore,
+): NationalTeamPayload {
+  const tail = store.dates.length - 1;
+  const groups = NATIONAL_TEAM_GROUPS.map((group) => {
+    const series = store.groups[group.name] ?? { shares: [], flows: [] };
+    const totalSharesYi = series.shares[tail] ?? 0;
+    const prevShares = tail > 0 ? series.shares[tail - 1] : null;
+    const shares20Ago = tail >= 20 ? series.shares[tail - 20] : null;
+    const dayFlow = series.flows[tail] ?? null;
+    let flow20: number | null = null;
+    if (tail >= 19) {
+      let sum = 0;
+      let complete = true;
+      for (let i = tail - 19; i <= tail; i += 1) {
+        const flow = series.flows[i];
+        if (flow === null || flow === undefined) {
+          complete = false;
+          break;
+        }
+        sum += flow;
+      }
+      if (complete) flow20 = round1(sum);
+    }
+    return {
+      name: group.name,
+      etfCount: group.etfs.length,
+      totalSharesYi,
+      dayFlowYi: dayFlow === null ? null : round1(dayFlow),
+      flow20Yi: flow20,
+      dayShareChangeYi:
+        prevShares === null || prevShares === undefined
+          ? null
+          : round2(totalSharesYi - prevShares),
+      flow20ShareChangeYi:
+        shares20Ago === null || shares20Ago === undefined
+          ? null
+          : round2(totalSharesYi - shares20Ago),
+      historyShares: series.shares,
+    };
+  });
+  const sumOrNull = (values: (number | null)[]): number | null =>
+    values.some((value) => value === null)
+      ? null
+      : round1(
+          values.reduce<number>((sum, value) => sum + (value ?? 0), 0),
+        );
+  return {
+    dataDate: store.dates[tail] ?? "",
+    groups,
+    historyDates: store.dates,
+    total20Yi: sumOrNull(groups.map((group) => group.flow20Yi)),
+    total20ShareChangeYi: sumOrNull(
+      groups.map((group) => group.flow20ShareChangeYi),
+    ),
+    daySixYi: sumOrNull(groups.map((group) => group.dayFlowYi)),
+    daySixShareChangeYi: sumOrNull(
+      groups.map((group) => group.dayShareChangeYi),
+    ),
+    source: "沪深交易所每日份额",
+  };
+}
+
+
 export const Actions = {
   getHome: defineAction({
     description:
@@ -2181,6 +2902,230 @@ export const Actions = {
         sectorTaskMessage(jobId, needs),
       );
       return { status: job.status, jobId: job.id, board, error: job.error };
+    },
+  }),
+
+  getNationalTeamEtf: defineAction({
+    description:
+      "Returns the 国家队资金 card data: daily ETF total shares for the six broad-base groups （沪深300/上证50/中证500/中证1000/创业板/科创50, 19 ETFs) summed from the SSE/SZSE public daily share disclosures, each group's daily total-share history (historyDates + historyShares, for the tabbed fluctuation charts; seeded once from the previous source's accumulated series, then appended from the exchanges each trading day), single-day and 20-trading-day estimated net subscription in 亿元 (per-ETF share change × close; null with the share change in 亿份 alongside when prices are unavailable), and the six-group sums, labeled with its data date (SSE STAT_DATE). Shares are all holders combined, not 国家队 holdings. Attempts are throttled to one per 2 hours on open (force=true refetches; a weekday-morning scheduled refresh keeps the series gap-free); on fetch failure or a mixed-date沪深 snapshot the last settled data is served with its date, or data=null when nothing is stored yet.",
+    request: z.object({ force: z.boolean().default(false) }),
+    response: z.object({
+      data: nationalTeamPayload.extend({ fetchedAt: z.string() }).nullable(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const now = new Date();
+      const nowIso = now.toISOString();
+      let store = await readNationalTeamStore(ctx);
+      const throttled =
+        store !== null &&
+        !args.force &&
+        store.lastAttemptAt !== null &&
+        now.getTime() - Date.parse(store.lastAttemptAt) <
+          NATIONAL_TEAM_ATTEMPT_THROTTLE_MS;
+      // One-time history seeding (legacy cache / series.json) until
+      // it succeeds; after that the exchanges are the only source.
+      if ((!store || !store.seeded) && !throttled) {
+        const seed = await fetchNationalTeamSeed(ctx);
+        if (seed) {
+          const merged = store
+            ? mergeSeedIntoStore(store, seed)
+            : storeFromSeed(seed);
+          if (merged) {
+            store = merged;
+            await writeNationalTeamStore(ctx, store);
+          }
+        }
+      }
+      const serve = (error: string | null) =>
+        store
+          ? {
+              data: {
+                ...nationalTeamPayloadFromStore(store),
+                fetchedAt: store.settledAt ?? store.lastAttemptAt ?? nowIso,
+              },
+              error,
+            }
+          : { data: null, error };
+      if (store && throttled) return serve(null);
+
+      const { snapshot, error } = await fetchExchangeSnapshot();
+      if (!snapshot) {
+        if (store) {
+          store = { ...store, lastAttemptAt: nowIso };
+          await writeNationalTeamStore(ctx, store);
+          // Background failures stay silent (the card shows its data
+          // date); only a manual refresh reports the failure.
+          return serve(
+            args.force ? `更新失败，显示上次数据：${error ?? "未知错误"}` : null,
+          );
+        }
+        return { data: null, error: error ?? "国家队资金数据取数失败" };
+      }
+
+      if (!store) {
+        // Seeding unavailable and nothing stored: start accumulating
+        // from the exchanges alone; seeding retries on later opens
+        // and merges under these points.
+        const groups: NationalTeamHistoryStore["groups"] = {};
+        for (const group of NATIONAL_TEAM_GROUPS) {
+          groups[group.name] = {
+            shares: [snapshot.groupTotals[group.name] ?? null],
+            flows: [null],
+          };
+        }
+        store = {
+          seeded: false,
+          dates: [snapshot.dataDate],
+          groups,
+          snapshot: {
+            date: snapshot.dataDate,
+            sharesByCode: snapshot.sharesByCode,
+            closeByCode: Object.fromEntries(
+              NATIONAL_TEAM_ETFS.map((etf) => [etf.code, null]),
+            ),
+          },
+          lastAttemptAt: nowIso,
+          settledAt: nowIso,
+        };
+        await writeNationalTeamStore(ctx, store);
+        return serve(null);
+      }
+
+      const tail = store.dates.length - 1;
+      const tailDate = store.dates[tail] ?? "";
+      const mixedNote = "沪深交易所数据日期不一致，显示上次数据";
+      const refuseMixed = async () => {
+        if (store) {
+          store = { ...store, lastAttemptAt: nowIso };
+          await writeNationalTeamStore(ctx, store);
+        }
+        return serve(args.force ? mixedNote : null);
+      };
+
+      if (snapshot.dataDate < tailDate) {
+        // Source behind what is already stored: keep the newer data.
+        return refuseMixed();
+      }
+
+      if (snapshot.dataDate === tailDate) {
+        // Same share date as stored: settle only when the exchange
+        // sums agree with the stored tail. A disagreement means one
+        // exchange has already cleared the next trading day while
+        // the other has not (the evening mixed-date window) —
+        // overwriting the tail with that mix would corrupt the
+        // series, so serve the stored data and retry later.
+        const agrees = NATIONAL_TEAM_GROUPS.every((group) => {
+          const stored = store?.groups[group.name]?.shares[tail];
+          const fresh = snapshot.groupTotals[group.name];
+          return (
+            stored !== null &&
+            stored !== undefined &&
+            fresh !== undefined &&
+            Math.abs(stored - fresh) <= 0.02
+          );
+        });
+        if (!agrees) return refuseMixed();
+        store = {
+          ...store,
+          snapshot: {
+            date: snapshot.dataDate,
+            sharesByCode: snapshot.sharesByCode,
+            closeByCode:
+              store.snapshot?.date === snapshot.dataDate
+                ? store.snapshot.closeByCode
+                : Object.fromEntries(
+                    NATIONAL_TEAM_ETFS.map((etf) => [etf.code, null]),
+                  ),
+          },
+          lastAttemptAt: nowIso,
+          settledAt: nowIso,
+        };
+        await writeNationalTeamStore(ctx, store);
+        return serve(null);
+      }
+
+      // New trading day. Refuse when SZSE is demonstrably behind:
+      // its label predates the SSE date, or every SZ share is
+      // byte-identical to the previous settled snapshot while SSE
+      // advanced (SZSE has not cleared the new day yet; genuine
+      // all-unchanged SZ shares do not happen).
+      const szCodes = NATIONAL_TEAM_ETFS.filter(
+        (etf) => etf.exchange === "SZ",
+      ).map((etf) => etf.code);
+      const prevSnapshot = store.snapshot;
+      const szStale =
+        (snapshot.szLabelDate !== null &&
+          snapshot.szLabelDate < snapshot.dataDate) ||
+        (prevSnapshot !== null &&
+          prevSnapshot.date === tailDate &&
+          szCodes.every(
+            (code) =>
+              prevSnapshot.sharesByCode[code] === snapshot.sharesByCode[code],
+          ));
+      if (szStale) return refuseMixed();
+
+      // Day flows need the previous trading day's per-ETF snapshot
+      // and this day's closes. A long calendar gap means trading
+      // days were missed (the Δ would span several days), so the
+      // flow stays null and the card shows the share change.
+      const gapDays =
+        (Date.parse(`${snapshot.dataDate}T00:00:00Z`) -
+          Date.parse(`${tailDate}T00:00:00Z`)) /
+        86400000;
+      const canComputeFlow =
+        prevSnapshot !== null &&
+        prevSnapshot.date === tailDate &&
+        Number.isFinite(gapDays) &&
+        gapDays <= 12;
+      const closes = canComputeFlow
+        ? await fetchEtfCloses(snapshot.dataDate)
+        : Object.fromEntries(
+            NATIONAL_TEAM_ETFS.map((etf) => [etf.code, null]),
+          );
+      const groups: NationalTeamHistoryStore["groups"] = {};
+      for (const group of NATIONAL_TEAM_GROUPS) {
+        const series = store.groups[group.name] ?? { shares: [], flows: [] };
+        let dayFlow: number | null = null;
+        if (canComputeFlow && prevSnapshot) {
+          let sum = 0;
+          let complete = true;
+          for (const etf of group.etfs) {
+            const prevShares = prevSnapshot.sharesByCode[etf.code];
+            const freshShares = snapshot.sharesByCode[etf.code];
+            const close = closes[etf.code];
+            if (
+              prevShares === undefined ||
+              freshShares === undefined ||
+              close === null ||
+              close === undefined
+            ) {
+              complete = false;
+              break;
+            }
+            sum += (freshShares - prevShares) * close;
+          }
+          if (complete) dayFlow = round2(sum);
+        }
+        groups[group.name] = {
+          shares: [...series.shares, snapshot.groupTotals[group.name] ?? null],
+          flows: [...series.flows, dayFlow],
+        };
+      }
+      store = {
+        ...store,
+        dates: [...store.dates, snapshot.dataDate],
+        groups,
+        snapshot: {
+          date: snapshot.dataDate,
+          sharesByCode: snapshot.sharesByCode,
+          closeByCode: closes,
+        },
+        lastAttemptAt: nowIso,
+        settledAt: nowIso,
+      };
+      await writeNationalTeamStore(ctx, store);
+      return serve(null);
     },
   }),
 
